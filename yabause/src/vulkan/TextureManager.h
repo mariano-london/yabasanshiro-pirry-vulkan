@@ -106,7 +106,7 @@ protected:
   unsigned int _pDirtyMin = 0xFFFFFFFFu, _pDirtyMax = 0; /* rows written since the last upload */
   uint32_t _cramSeq = 0;
   uint32_t _pendGen = 0, _pendSrcAddr = 0, _pendSrcLen = 0, _pendExtra = 0, _pendCramGen = 0; uint8_t _pendCramDep = 0;
-  void allocateIn(unsigned int & cx, unsigned int & cy, unsigned int & ymax, unsigned int rowLimit,
+  bool allocateIn(unsigned int & cx, unsigned int & cy, unsigned int & ymax, unsigned int rowLimit,
                   CharTexture *, unsigned int, unsigned int, unsigned int *, unsigned int *);
   TexCacheTable _texCachePrev; /* statistics only: last frame's keys, to measure how many misses a persistent cache could save */
   VIDVulkan * vulkan;
@@ -128,6 +128,12 @@ public:
   void resetCache();
 
   static const unsigned int kTransientRows = 640;
+  /* Hard ceiling on the persistent area's row usage (VERSION-1.1-GOALS.txt item 35): growth used to be
+     unconditional and unbounded until a much-later, unreliable 3000-row heuristic reclaim -- on a real device,
+     with one atlas per frame set, that exhausted this handheld's swap-less RAM and froze the whole system, not
+     just the app. 2048 rows * 512 width * 4 bytes = 4 MB per atlas, 8 MB total for both frame sets: real room for
+     the persistent cache to help, with an actual enforced stop before it can run away again. */
+  static const unsigned int kPersistMaxRows = 2048;
   /* Only the instance that decodes VDP2 tiles asks for persistence (the VDP1 renderer has its own TextureManager). */
   void allowPersist() { _persistAllowed = true; }
   bool persistActive() const { return _persistActive; }

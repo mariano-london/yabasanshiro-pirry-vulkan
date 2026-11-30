@@ -85,6 +85,14 @@ protected:
   Buffer ssbo_paraA_;
   Buffer rbgUniform;
 
+  /* Dirty-page tracking for ssbo_vram_ (yabasanshiro-pirry-vulkan): per-INSTANCE, not a function-local static. There are two
+     RBGGeneratorVulkan instances (one per frame set, see VIDVulkan.h FrameSet), each with its own physical ssbo_vram_ buffer.
+     A shared/global shadow would wrongly apply instance A's "what changed since last copy" to instance B's buffer, which holds
+     older contents. all-0xFFFFFFFF forces a full copy on the first call (0 is a valid real sequence number, so it cannot mean
+     "never copied"). */
+  uint32_t vramUploadedSeq_[128];
+  bool vramFirstUpload_ = true;
+
   vk::PipelineLayout pipelineLayout = nullptr;
   vk::DescriptorPool descriptorPool = nullptr;
   vk::DescriptorSetLayout descriptorSetLayout = nullptr;

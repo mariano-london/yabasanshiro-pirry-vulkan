@@ -39,6 +39,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 void YabaTexStatFrame();   /* TextureManager.cpp */
 void YabaTileStatFrame();  /* below, statistics */
 static unsigned long g_pathCalls[5];
+static unsigned long g_diag09600_lineEffect = 0, g_diag09600_effectToMain = 0;   /* temporary, see Vdp2DrawEnd */
 
 #include <unordered_set>
 #include "Shared.h"
@@ -797,6 +798,9 @@ static void flightDump(const char * tag) {
 
 void VIDVulkan::Vdp2DrawEnd(void)
 {
+  static int diag_09600 = -1;
+  if (diag_09600 < 0) { const char * e = getenv("YABA_VK_DIAG_09600"); diag_09600 = (e && e[0] == '1') ? 1 : 0; }
+  bool diagMainPassDone = false;
   if (_renderer == nullptr) return;
   const VkDevice device = _renderer->GetVulkanDevice();
   if (device == VK_NULL_HANDLE) return;
@@ -1047,10 +1051,13 @@ void VIDVulkan::Vdp2DrawEnd(void)
     render_pass_begin_info.renderArea = render_area;
     render_pass_begin_info.clearValueCount = clear_values.size();
     render_pass_begin_info.pClearValues = clear_values.data();
+    YABA_VK_LABEL(_command_buffers[fi], "pass:nativeOSDonly");
     vkCmdBeginRenderPass(_command_buffers[fi], &render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
     NanovgVulkanSetDevices(device, this->getPhysicalDevice(), _renderer->getWindow()->GetVulkanRenderPass(), _command_buffers[fi]);
     OSDDisplayMessages(NULL, 0, 0);
     vkCmdEndRenderPass(_command_buffers[fi]);
+    YABA_VK_LABEL_END(_command_buffers[fi]);
+    _renderer->getWindow()->MarkSwapchainColorAttachment();
 
   }
   else {
@@ -1072,10 +1079,12 @@ void VIDVulkan::Vdp2DrawEnd(void)
       tmp_render_pass_begin_info.renderArea = tmp_render_area;
       tmp_render_pass_begin_info.clearValueCount = clear_values.size();
       tmp_render_pass_begin_info.pClearValues = clear_values.data();
+      YABA_VK_LABEL(_command_buffers[fi], "pass:scene(subRenderTarget)");
       vkCmdBeginRenderPass(_command_buffers[fi], &tmp_render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
 
     }
     else {
+      YABA_VK_LABEL(_command_buffers[fi], "pass:scene(main)");
       vkCmdBeginRenderPass(_command_buffers[fi], &render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
     }
 
@@ -1352,9 +1361,13 @@ void VIDVulkan::Vdp2DrawEnd(void)
     }
 
     vkCmdEndRenderPass(_command_buffers[fi]);
+    YABA_VK_LABEL_END(_command_buffers[fi]);
+    _renderer->getWindow()->MarkSwapchainColorAttachment();
+    diagMainPassDone = true;
     gpuTimer.mark(_command_buffers[fi], "scene");
 
     if (resolutionMode != RES_NATIVE) {
+      YABA_VK_LABEL(_command_buffers[fi], "pass:viewportOnly(main)");
       vkCmdBeginRenderPass(_command_buffers[fi], &render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
       auto c = vk::CommandBuffer(_command_buffers[fi]);
       vk::Viewport viewport;
@@ -1374,17 +1387,22 @@ void VIDVulkan::Vdp2DrawEnd(void)
                             (int)_renderer->getWindow()->GetVulkanSurfaceSize().height);
       c.setScissor(0, 1, &scissor);
       vkCmdEndRenderPass(_command_buffers[fi]);
+      YABA_VK_LABEL_END(_command_buffers[fi]);
+      _renderer->getWindow()->MarkSwapchainColorAttachment();
       blitSubRenderTarget(_command_buffers[fi]);
       gpuTimer.mark(_command_buffers[fi], "blit");
       {
         /* The OSD used to be recorded here OUTSIDE any render pass (VUID-vkCmdDraw-renderpass), with no
            dynamic viewport/scissor set. Give it a keep pass over the whole surface. */
+        if (diag_09600) printf("DIAG09600: osd_begin keep pass, mainPassDone=%d\n", (int)diagMainPassDone);
         VkRenderPassBeginInfo osd_begin{};
         osd_begin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         osd_begin.renderPass = _renderer->getWindow()->GetVulkanKeepRenderPass();
         osd_begin.framebuffer = _renderer->getWindow()->GetVulkanActiveFramebuffer();
         osd_begin.renderArea.offset = { 0, 0 };
         osd_begin.renderArea.extent = _renderer->getWindow()->GetVulkanSurfaceSize();
+        _renderer->getWindow()->EnsureSwapchainColorAttachment(_command_buffers[fi]);
+        YABA_VK_LABEL(_command_buffers[fi], "pass:osd(keep)");
         vkCmdBeginRenderPass(_command_buffers[fi], &osd_begin, VK_SUBPASS_CONTENTS_INLINE);
         auto oc = vk::CommandBuffer(_command_buffers[fi]);
         vk::Viewport ov;
@@ -1400,6 +1418,7 @@ void VIDVulkan::Vdp2DrawEnd(void)
         NanovgVulkanSetDevices(device, this->getPhysicalDevice(), _renderer->getWindow()->GetVulkanRenderPass(), _command_buffers[fi]);
         OSDDisplayMessages(NULL, 0, 0);
         vkCmdEndRenderPass(_command_buffers[fi]);
+        YABA_VK_LABEL_END(_command_buffers[fi]);
         gpuTimer.mark(_command_buffers[fi], "osd");
       }
     }
@@ -1578,7 +1597,7 @@ void VIDVulkan::updateBackColor() {
     scrAddr = (((fixVdp2Regs->BKTAU & 0x3) << 16) | fixVdp2Regs->BKTAL) * 2;
 
   readVdp2ColorOffset(fixVdp2Regs, &info, 0x20);
-  dot = T1ReadWord(Vdp2Ram, scrAddr);
+  dot = T1ReadWord(Vdp2RamRender, scrAddr);
   u32* back_pixel_data = backColor.dynamicBuf;
   int lineCount = 1;
   if ((fixVdp2Regs->BKTAU & 0x8000) != 0) {
@@ -1587,7 +1606,7 @@ void VIDVulkan::updateBackColor() {
 
   for (int i = 0; i < lineCount; i++) {
     u8 r, g, b, a;
-    dot = T1ReadWord(Vdp2Ram, (scrAddr + 2 * i));
+    dot = T1ReadWord(Vdp2RamRender, (scrAddr + 2 * i));
     r = Y_MAX(((dot & 0x1F) << 3) + info.cor, 0);
     g = Y_MAX((((dot & 0x3E0) >> 5) << 3) + info.cog, 0);
     b = Y_MAX((((dot & 0x7C00) >> 10) << 3) + info.cob, 0);
@@ -1634,7 +1653,7 @@ void VIDVulkan::updateLineColor(void) {
 
   addr = (fixVdp2Regs->LCTA.all & 0x7FFFF) * 0x2;
   for (i = 0; i < line_cnt; i++) {
-    u16 LineColorRamAdress = T1ReadWord(Vdp2Ram, addr);
+    u16 LineColorRamAdress = T1ReadWord(Vdp2RamRender, addr);
     *(line_pixel_data) = Vdp2ColorRamGetColor(LineColorRamAdress, alpha);
     line_pixel_data++;
     addr += inc;
@@ -1658,7 +1677,7 @@ void VIDVulkan::Vdp2DrawScreens(void)
   else
     scrAddr = (((fixVdp2Regs->BKTAU & 0x3) << 16) | fixVdp2Regs->BKTAL) * 2;
 
-  dot = T1ReadWord(Vdp2Ram, scrAddr);
+  dot = T1ReadWord(Vdp2RamRender, scrAddr);
   setClearColor(
     (float)(((dot & 0x1F) << 3) + info.cor) / (float)(0xFF),
     (float)((((dot & 0x3E0) >> 5) << 3) + info.cog) / (float)(0xFF),
@@ -2564,7 +2583,7 @@ void VIDVulkan::drawNBG0() {
     if (!info.enable) return;
 
     // Read in Parameter B
-    Vdp2ReadRotationTable(1, &paraB, fixVdp2Regs, Vdp2Ram);
+    Vdp2ReadRotationTable(1, &paraB, fixVdp2Regs, Vdp2RamRender);
 
     if ((info.isbitmap = fixVdp2Regs->CHCTLA & 0x2) != 0)
     {
@@ -3508,7 +3527,7 @@ void VIDVulkan::drawNBG2() {
     }
   }
 
-  if ((*Vdp2External.perline_alpha & 0x100) != 0) {
+  if ((Vdp2PerlineAlphaLoad(&Vdp2External.perline_alpha) & 0x100) != 0) {
     TextureCache tmpc;
     info.sh = 0;
     info.sv = 0;
@@ -3671,7 +3690,7 @@ void VIDVulkan::drawNBG3() {
     }
   }
 
-  if ((*Vdp2External.perline_alpha & 0x80) != 0) {
+  if ((Vdp2PerlineAlphaLoad(&Vdp2External.perline_alpha) & 0x80) != 0) {
     TextureCache tmpc;
     info.sh = 0;
     info.sv = 0;
@@ -3731,7 +3750,7 @@ void VIDVulkan::drawRBG0() {
   if (!(info->enable & Vdp2External.disptoggle) || (info->priority == 0)) {
 
     if (Vdp1Regs->TVMR & 0x02) {
-      Vdp2ReadRotationTable(0, &paraA, fixVdp2Regs, Vdp2Ram);
+      Vdp2ReadRotationTable(0, &paraA, fixVdp2Regs, Vdp2RamRender);
     }
     return;
   }
@@ -3762,12 +3781,12 @@ void VIDVulkan::drawRBG0() {
   info->linescrolltbl = 0;
   info->lineinc = 0;
 
-  Vdp2ReadRotationTable(0, &paraA, fixVdp2Regs, Vdp2Ram);
-  Vdp2ReadRotationTable(1, &paraB, fixVdp2Regs, Vdp2Ram);
-  A0_Updated = 0;
-  A1_Updated = 0;
-  B0_Updated = 0;
-  B1_Updated = 0;
+  Vdp2ReadRotationTable(0, &paraA, fixVdp2Regs, Vdp2RamRender);
+  Vdp2ReadRotationTable(1, &paraB, fixVdp2Regs, Vdp2RamRender);
+  __atomic_store_n(&A0_Updated, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&A1_Updated, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&B0_Updated, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&B1_Updated, 0, __ATOMIC_RELEASE);
 
   //paraA.PlaneAddr = (void FASTCALL(*)(void *, int, Vdp2*))&Vdp2ParameterAPlaneAddr;
   //paraB.PlaneAddr = (void FASTCALL(*)(void *, int, Vdp2*))&Vdp2ParameterBPlaneAddr;
@@ -4202,7 +4221,7 @@ void VIDVulkan::drawRotation(RBGDrawInfo * rbg, VdpPipeline ** pipleLine)
     if (info->LineColorBase != 0)
     {
       rbg->line_info.blendmode = 0;
-      rbg->LineColorRamAdress = (T1ReadWord(Vdp2Ram, info->LineColorBase) & 0x7FF);// +info->coloroffset;
+      rbg->LineColorRamAdress = (T1ReadWord(Vdp2RamRender, info->LineColorBase) & 0x7FF);// +info->coloroffset;
 
       u64 cacheaddr = 0xA0000000DAD;
       YglTMAllocate(_Ygl->texture_manager, &rbg->line_texture, rbg->vres, 1, &x, &y);
@@ -4251,7 +4270,7 @@ void VIDVulkan::drawRotation(RBGDrawInfo * rbg, VdpPipeline ** pipleLine)
     if (info->LineColorBase != 0)
     {
       rbg->line_info.blendmode = 0;
-      rbg->LineColorRamAdress = (T1ReadWord(Vdp2Ram, info->LineColorBase) & 0x7FF);// +info->coloroffset;
+      rbg->LineColorRamAdress = (T1ReadWord(Vdp2RamRender, info->LineColorBase) & 0x7FF);// +info->coloroffset;
 
       u64 cacheaddr = 0xA0000000DAD;
       tm->allocate(&rbg->line_texture, rbg->vres, 1, &x, &y);
@@ -4292,7 +4311,7 @@ static inline int vdp2rGetKValue(vdp2rotationparameter_struct * parameter, float
   int h = ceilf(parameter->KtablV + (parameter->deltaKAx * i));
   if (parameter->coefdatasize == 2) {
     if (parameter->k_mem_type == 0) { // vram
-      kdata = T1ReadWord(Vdp2Ram, (parameter->coeftbladdr + (int)(h << 1)) & 0x7FFFF);
+      kdata = T1ReadWord(Vdp2RamRender, (parameter->coeftbladdr + (int)(h << 1)) & 0x7FFFF);
     }
     else { // cram
       kdata = Vdp2ColorRamReadWord(((parameter->coeftbladdr + (int)(h << 1)) & 0x7FF) + 0x800);
@@ -4308,7 +4327,7 @@ static inline int vdp2rGetKValue(vdp2rotationparameter_struct * parameter, float
   }
   else {
     if (parameter->k_mem_type == 0) { // vram
-      kdata = T1ReadLong(Vdp2Ram, (parameter->coeftbladdr + (int)(h << 2)) & 0x7FFFF);
+      kdata = T1ReadLong(Vdp2RamRender, (parameter->coeftbladdr + (int)(h << 2)) & 0x7FFFF);
     }
     else { // cram
       kdata = Vdp2ColorRamReadLong(((parameter->coeftbladdr + (int)(h << 2)) & 0x7FF) + 0x800);
@@ -4371,7 +4390,7 @@ static inline u32 Vdp2RotationFetchPixel(vdp2draw_struct *info, int x, int y, in
   switch (info->colornumber)
   {
   case 0: // 4 BPP
-    dot = T1ReadByte(Vdp2Ram, ((info->charaddr + (((y * cellw) + x) >> 1)) & 0x7FFFF));
+    dot = T1ReadByte(Vdp2RamRender, ((info->charaddr + (((y * cellw) + x) >> 1)) & 0x7FFFF));
     if (!(x & 0x1)) dot >>= 4;
     if (!(dot & 0xF) && info->transparencyenable) return 0x00000000;
     else {
@@ -4391,7 +4410,7 @@ static inline u32 Vdp2RotationFetchPixel(vdp2draw_struct *info, int x, int y, in
       return   cramindex | alpha << 24;
     }
   case 1: // 8 BPP
-    dot = T1ReadByte(Vdp2Ram, ((info->charaddr + (y * cellw) + x) & 0x7FFFF));
+    dot = T1ReadByte(Vdp2RamRender, ((info->charaddr + (y * cellw) + x) & 0x7FFFF));
     if (!(dot & 0xFF) && info->transparencyenable) return 0x00000000;
     else {
       cramindex = info->coloroffset + ((info->paladdr << 4) | (dot & 0xFF));
@@ -4410,7 +4429,7 @@ static inline u32 Vdp2RotationFetchPixel(vdp2draw_struct *info, int x, int y, in
       return   cramindex | alpha << 24;
     }
   case 2: // 16 BPP(palette)
-    dot = T1ReadWord(Vdp2Ram, ((info->charaddr + ((y * cellw) + x) * 2) & 0x7FFFF));
+    dot = T1ReadWord(Vdp2RamRender, ((info->charaddr + ((y * cellw) + x) * 2) & 0x7FFFF));
     if ((dot == 0) && info->transparencyenable) return 0x00000000;
     else {
       cramindex = (info->coloroffset + dot);
@@ -4429,11 +4448,11 @@ static inline u32 Vdp2RotationFetchPixel(vdp2draw_struct *info, int x, int y, in
       return   cramindex | alpha << 24;
     }
   case 3: // 16 BPP(RGB)
-    dot = T1ReadWord(Vdp2Ram, ((info->charaddr + ((y * cellw) + x) * 2) & 0x7FFFF));
+    dot = T1ReadWord(Vdp2RamRender, ((info->charaddr + ((y * cellw) + x) * 2) & 0x7FFFF));
     if (!(dot & 0x8000) && info->transparencyenable) return 0x00000000;
     else return SAT2YAB1(alpha, dot);
   case 4: // 32 BPP
-    dot = T1ReadLong(Vdp2Ram, ((info->charaddr + ((y * cellw) + x) * 4) & 0x7FFFF));
+    dot = T1ReadLong(Vdp2RamRender, ((info->charaddr + ((y * cellw) + x) * 4) & 0x7FFFF));
     if (!(dot & 0x80000000) && info->transparencyenable) return 0x00000000;
     else return SAT2YAB2(alpha, (dot >> 16), dot);
   default:
@@ -4523,7 +4542,7 @@ void VIDVulkan::drawRotation_in(RBGDrawInfo * rbg) {
       }
       for (int jj = 0; jj < lvres; jj++) {
         if ((fixVdp2Regs->LCTA.part.U & 0x8000) != 0) {
-          rbg->LineColorRamAdress = T1ReadWord(Vdp2Ram, info->LineColorBase + lineInc * (int)(j));
+          rbg->LineColorRamAdress = T1ReadWord(Vdp2RamRender, info->LineColorBase + lineInc * (int)(j));
           *line_texture->textdata = rbg->LineColorRamAdress | (linecl << 24);
           line_texture->textdata++;
           if (vres >= 480) {
@@ -4574,7 +4593,7 @@ void VIDVulkan::drawRotation_in(RBGDrawInfo * rbg) {
     if (rbg->useb)
     {
 #if 0 // PERLINE
-      Vdp2ReadRotationTable(1, &paraB, regs, Vdp2Ram);
+      Vdp2ReadRotationTable(1, &paraB, regs, Vdp2RamRender);
       paraB.dx = paraB.A * paraB.deltaX + paraB.B * paraB.deltaY;
       paraB.dy = paraB.D * paraB.deltaX + paraB.E * paraB.deltaY;
       paraB.Xp = paraB.A * (paraB.Px - paraB.Cx) + paraB.B * (paraB.Py - paraB.Cy)
@@ -4606,7 +4625,7 @@ void VIDVulkan::drawRotation_in(RBGDrawInfo * rbg) {
     if (info->LineColorBase != 0)
     {
       if ((fixVdp2Regs->LCTA.part.U & 0x8000) != 0) {
-        rbg->LineColorRamAdress = T1ReadWord(Vdp2Ram, info->LineColorBase + lineInc * (int)(j));
+        rbg->LineColorRamAdress = T1ReadWord(Vdp2RamRender, info->LineColorBase + lineInc * (int)(j));
         *line_texture->textdata = rbg->LineColorRamAdress | (linecl << 24);
         line_texture->textdata++;
       }
@@ -4936,7 +4955,7 @@ void VIDVulkan::genLineinfo(vdp2draw_struct *info)
     index = 0;
     if (VDPLINE_SX(info->islinescroll))
     {
-      info->lineinfo[lineindex].LineScrollValH = T1ReadWord(Vdp2Ram, info->linescrolltbl + (i / info->lineinc)*bound);
+      info->lineinfo[lineindex].LineScrollValH = T1ReadWord(Vdp2RamRender, info->linescrolltbl + (i / info->lineinc)*bound);
       if ((info->lineinfo[lineindex].LineScrollValH & 0x400)) info->lineinfo[lineindex].LineScrollValH |= 0xF800; else info->lineinfo[lineindex].LineScrollValH &= 0x07FF;
       index += 4;
     }
@@ -4946,7 +4965,7 @@ void VIDVulkan::genLineinfo(vdp2draw_struct *info)
 
     if (VDPLINE_SY(info->islinescroll))
     {
-      info->lineinfo[lineindex].LineScrollValV = T1ReadWord(Vdp2Ram, info->linescrolltbl + (i / info->lineinc)*bound + index);
+      info->lineinfo[lineindex].LineScrollValV = T1ReadWord(Vdp2RamRender, info->linescrolltbl + (i / info->lineinc)*bound + index);
       if ((info->lineinfo[lineindex].LineScrollValV & 0x400)) info->lineinfo[lineindex].LineScrollValV |= 0xF800; else info->lineinfo[lineindex].LineScrollValV &= 0x07FF;
       index += 4;
     }
@@ -4956,8 +4975,8 @@ void VIDVulkan::genLineinfo(vdp2draw_struct *info)
 
     if (VDPLINE_SZ(info->islinescroll))
     {
-      val1 = T1ReadWord(Vdp2Ram, info->linescrolltbl + (i / info->lineinc)*bound + index);
-      val2 = T1ReadWord(Vdp2Ram, info->linescrolltbl + (i / info->lineinc)*bound + index + 2);
+      val1 = T1ReadWord(Vdp2RamRender, info->linescrolltbl + (i / info->lineinc)*bound + index);
+      val2 = T1ReadWord(Vdp2RamRender, info->linescrolltbl + (i / info->lineinc)*bound + index + 2);
       info->lineinfo[lineindex].CoordinateIncH = (((int)((val1) & 0x07) << 8) | (int)((val2) >> 8));
       index += 4;
     }
@@ -4972,7 +4991,7 @@ void VIDVulkan::genLineinfo(vdp2draw_struct *info)
 void VIDVulkan::generatePerLineColorCalcuration(vdp2draw_struct * info, int id) {
   int bit = 1 << id;
   int line = 0;
-  if (*Vdp2External.perline_alpha_draw & bit) {
+  if (Vdp2PerlineAlphaLoad(&Vdp2External.perline_alpha_draw) & bit) {
     u32 * linebuf;
     int line_shift = 0;
     if (vdp2height > 256) {
@@ -5366,7 +5385,7 @@ void VIDVulkan::drawBitmapCoordinateInc(vdp2draw_struct *info, CharTexture *text
           *texture->textdata++ = 0x0000;
         }
         else {
-          u8 dot = T1ReadByte(Vdp2Ram, baseaddr + addr);
+          u8 dot = T1ReadByte(Vdp2RamRender, baseaddr + addr);
           u32 alpha = info->alpha;
           if (!(h & 0x01)) dot >>= 4;
           if (!(dot & 0xF) && info->transparencyenable) *texture->textdata++ = 0x00000000;
@@ -5397,7 +5416,7 @@ void VIDVulkan::drawBitmapCoordinateInc(vdp2draw_struct *info, CharTexture *text
         int h = ((j*inch) >> 8);
         u32 alpha = info->alpha;
         u32 addr = ((sh + h)&(info->cellw - 1)) + sv * info->cellw;
-        u8 dot = T1ReadByte(Vdp2Ram, baseaddr + addr);
+        u8 dot = T1ReadByte(Vdp2RamRender, baseaddr + addr);
         if (!dot && info->transparencyenable) {
           *texture->textdata++ = 0; continue;
         }
@@ -5685,7 +5704,7 @@ void VIDVulkan::drawMap(vdp2draw_struct *info, CharTexture *texture) {
     for (h = -info->patternpixelwh; h < info->draww + info->patternpixelwh; h += info->patternpixelwh) {
 
       if (info->isverticalscroll) {
-        targetv = info->y + v + (T1ReadLong(Vdp2Ram, info->verticalscrolltbl + cell_count) >> 16);
+        targetv = info->y + v + (T1ReadLong(Vdp2RamRender, info->verticalscrolltbl + cell_count) >> 16);
         cell_count += info->verticalscrollinc;
         // determine which chara shoud be used.
         //mapy   = (v+sy) / (512 * info->planeh);
@@ -5813,7 +5832,7 @@ void VIDVulkan::drawMapPerLine(vdp2draw_struct *info, CharTexture *texture) {
       // info->verticalscrolltbl should be incremented by info->verticalscrollinc
       // each time there's a cell change and reseted at the end of the line...
       // or something like that :)
-      targetv += T1ReadLong(Vdp2Ram, info->verticalscrolltbl) >> 16;
+      targetv += T1ReadLong(Vdp2RamRender, info->verticalscrolltbl) >> 16;
     }
 
     if (VDPLINE_SZ(info->islinescroll)) {
@@ -6011,7 +6030,7 @@ void VIDVulkan::getPatternAddr(vdp2draw_struct *info)
   {
   case 1:
   {
-    u16 tmp = T1ReadWord(Vdp2Ram, info->addr);
+    u16 tmp = T1ReadWord(Vdp2RamRender, info->addr);
 
     info->addr += 2;
     info->specialfunction = (info->supplementdata >> 9) & 0x1;
@@ -6060,8 +6079,8 @@ void VIDVulkan::getPatternAddr(vdp2draw_struct *info)
     break;
   }
   case 2: {
-    u16 tmp1 = T1ReadWord(Vdp2Ram, (info->addr & 0x7FFFF));
-    u16 tmp2 = T1ReadWord(Vdp2Ram, (info->addr & 0x7FFFF) + 2);
+    u16 tmp1 = T1ReadWord(Vdp2RamRender, (info->addr & 0x7FFFF));
+    u16 tmp2 = T1ReadWord(Vdp2RamRender, (info->addr & 0x7FFFF) + 2);
     info->addr += 4;
     info->charaddr = tmp2 & 0x7FFF;
     info->flipfunction = (tmp1 & 0xC000) >> 14;
@@ -6099,7 +6118,7 @@ void VIDVulkan::getPalAndCharAddr(vdp2draw_struct *info, int planex, int x, int 
   {
   case 1:
   {
-    u16 tmp = T1ReadWord(Vdp2Ram, addr);
+    u16 tmp = T1ReadWord(Vdp2RamRender, addr);
 
     info->specialfunction = (info->supplementdata >> 9) & 0x1;
     info->specialcolorfunction = (info->supplementdata >> 8) & 0x1;
@@ -6147,8 +6166,8 @@ void VIDVulkan::getPalAndCharAddr(vdp2draw_struct *info, int planex, int x, int 
     break;
   }
   case 2: {
-    u16 tmp1 = T1ReadWord(Vdp2Ram, addr);
-    u16 tmp2 = T1ReadWord(Vdp2Ram, addr + 2);
+    u16 tmp1 = T1ReadWord(Vdp2RamRender, addr);
+    u16 tmp2 = T1ReadWord(Vdp2RamRender, addr + 2);
     info->charaddr = tmp2 & 0x7FFF;
     info->flipfunction = (tmp1 & 0xC000) >> 14;
     switch (info->colornumber) {
@@ -6185,6 +6204,9 @@ void YabaTileStatFrame() {
     printf("PATHSTAT: per frame: drawMapPerLine %.2f, drawMapPerLineNbg23 %.2f, drawBitmapLineScroll %.2f, drawRotation %.2f, drawMap %.2f\n",
            (double)g_pathCalls[0] / 120, (double)g_pathCalls[1] / 120, (double)g_pathCalls[2] / 120, (double)g_pathCalls[3] / 120, (double)g_pathCalls[4] / 120);
     for (int i = 0; i < 5; i++) g_pathCalls[i] = 0;
+    printf("DIAG09600STAT: per frame: lineEffect %.2f, effectToMain %.2f\n",
+           (double)g_diag09600_lineEffect / 120, (double)g_diag09600_effectToMain / 120);
+    g_diag09600_lineEffect = g_diag09600_effectToMain = 0;
     fflush(stdout); g_tileTotal = g_tileBlank = g_tileOff = g_tileSkipped = 0;
   }
   g_blankKeys.clear();
@@ -6477,7 +6499,7 @@ void VIDVulkan::drawCell(vdp2draw_struct *info, CharTexture *texture)
 u32 VIDVulkan::getPixel4bpp(vdp2draw_struct *info, u32 addr, CharTexture *texture) {
 
   u32 cramindex;
-  u16 dotw = T1ReadWord(Vdp2Ram, addr & 0x7FFFF);
+  u16 dotw = T1ReadWord(Vdp2RamRender, addr & 0x7FFFF);
   u8 dot;
   u32 alpha = 0xFF;
 
@@ -6534,7 +6556,7 @@ u32 VIDVulkan::getPixel4bpp(vdp2draw_struct *info, u32 addr, CharTexture *textur
 u32 VIDVulkan::getPixel8bpp(vdp2draw_struct *info, u32 addr, CharTexture *texture) {
 
   u32 cramindex;
-  u16 dotw = T1ReadWord(Vdp2Ram, addr & 0x7FFFF);
+  u16 dotw = T1ReadWord(Vdp2RamRender, addr & 0x7FFFF);
   u8 dot;
   u32 alpha = info->alpha;
 
@@ -6563,7 +6585,7 @@ u32 VIDVulkan::getPixel8bpp(vdp2draw_struct *info, u32 addr, CharTexture *textur
 u32 VIDVulkan::getPixel16bpp(vdp2draw_struct *info, u32 addr) {
   u32 cramindex;
   u8 alpha = info->alpha;
-  u16 dot = T1ReadWord(Vdp2Ram, addr & 0x7FFFF);
+  u16 dot = T1ReadWord(Vdp2RamRender, addr & 0x7FFFF);
   if ((dot == 0) && info->transparencyenable) return 0x00000000;
   else {
     cramindex = info->coloroffset + dot;
@@ -6575,7 +6597,7 @@ u32 VIDVulkan::getPixel16bpp(vdp2draw_struct *info, u32 addr) {
 
 u32 VIDVulkan::getPixel16bppbmp(vdp2draw_struct *info, u32 addr) {
   u32 color;
-  u16 dot = T1ReadWord(Vdp2Ram, addr & 0x7FFFF);
+  u16 dot = T1ReadWord(Vdp2RamRender, addr & 0x7FFFF);
   if (!(dot & 0x8000) && info->transparencyenable) color = 0x00000000;
   else color = SAT2YAB1(info->alpha, dot);
   return color;
@@ -6584,8 +6606,8 @@ u32 VIDVulkan::getPixel16bppbmp(vdp2draw_struct *info, u32 addr) {
 u32 VIDVulkan::getPixel32bppbmp(vdp2draw_struct *info, u32 addr) {
   u32 color;
   u16 dot1, dot2;
-  dot1 = T1ReadWord(Vdp2Ram, addr & 0x7FFFF);
-  dot2 = T1ReadWord(Vdp2Ram, addr + 2 & 0x7FFFF);
+  dot1 = T1ReadWord(Vdp2RamRender, addr & 0x7FFFF);
+  dot2 = T1ReadWord(Vdp2RamRender, addr + 2 & 0x7FFFF);
   if (!(dot1 & 0x8000) && info->transparencyenable) color = 0x00000000;
   else color = SAT2YAB2(info->alpha, dot1, dot2);
   return color;
@@ -7225,8 +7247,10 @@ void VIDVulkan::renderToOffecreenTarget(VkCommandBuffer commandBuffer, VdpPipeli
   renderPassBeginInfo.clearValueCount = 2;
   renderPassBeginInfo.pClearValues = clear_values.data();
 
+  YABA_VK_LABEL_END(commandBuffer);
   vkCmdEndRenderPass(commandBuffer);
 
+  YABA_VK_LABEL(commandBuffer, "pass:renderToOffecreenTarget");
   vkCmdBeginRenderPass(commandBuffer, &renderPassBeginInfo, VK_SUBPASS_CONTENTS_INLINE);
 
   auto c = vk::CommandBuffer(commandBuffer);
@@ -7264,6 +7288,7 @@ void VIDVulkan::renderToOffecreenTarget(VkCommandBuffer commandBuffer, VdpPipeli
 
   vkCmdDrawIndexed(commandBuffer, render->indexSize, 1, 0, 0, 0);
 
+  YABA_VK_LABEL_END(commandBuffer);
   c.endRenderPass();
 
 
@@ -7271,6 +7296,7 @@ void VIDVulkan::renderToOffecreenTarget(VkCommandBuffer commandBuffer, VdpPipeli
 
 
 void VIDVulkan::renderWithLineEffectToMainTarget(VdpPipeline *p, VkCommandBuffer commandBuffer, const UniformBufferObject & ubo, VkImageView lineinfo) {
+  g_diag09600_lineEffect++;
 
   UniformBufferObject ubomini = ubo;
   VkRect2D render_area{};
@@ -7286,6 +7312,8 @@ void VIDVulkan::renderWithLineEffectToMainTarget(VdpPipeline *p, VkCommandBuffer
   render_pass_begin_info.clearValueCount = 0;
   render_pass_begin_info.pClearValues = nullptr;
 
+  _renderer->getWindow()->EnsureSwapchainColorAttachment(commandBuffer);
+  YABA_VK_LABEL(commandBuffer, "pass:renderWithLineEffectToMainTarget(keep)");
   vkCmdBeginRenderPass(commandBuffer, &render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
 
   auto c = vk::CommandBuffer(commandBuffer);
@@ -7351,6 +7379,7 @@ void VIDVulkan::renderWithLineEffectToMainTarget(VdpPipeline *p, VkCommandBuffer
 }
 
 void VIDVulkan::renderEffectToMainTarget(VkCommandBuffer commandBuffer, const UniformBufferObject & ubo, int mode) {
+  g_diag09600_effectToMain++;
 
   VkRect2D render_area{};
   render_area.offset.x = 0;
@@ -7365,6 +7394,8 @@ void VIDVulkan::renderEffectToMainTarget(VkCommandBuffer commandBuffer, const Un
   render_pass_begin_info.clearValueCount = 0;
   render_pass_begin_info.pClearValues = nullptr;
 
+  _renderer->getWindow()->EnsureSwapchainColorAttachment(commandBuffer);
+  YABA_VK_LABEL(commandBuffer, "pass:renderEffectToMainTarget(keep)");
   vkCmdBeginRenderPass(commandBuffer, &render_pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
 
   auto c = vk::CommandBuffer(commandBuffer);

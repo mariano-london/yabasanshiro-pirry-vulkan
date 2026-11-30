@@ -83,10 +83,17 @@ u8 * Vdp2RamRender = NULL;        /* VDP2 RAM as read by the render thread (snap
    buffer and the render thread reads that copy. Without it the emulation thread could rewrite line scroll tables and
    tile maps while the previous frame is still being drawn, so the drawn frame mixed old and new data (Earthworm Jim 2:
    background judder). Only a few pages change per frame (about 4-5 of 128), the copy is cheap. */
+/* Two buffers, alternating: Vdp1JoinPendingRenders() (below) only guarantees the render thread is at
+   most one dispatch behind (bounded depth 1), not fully drained, so a single buffer is no longer safe.
+   Writing into the slot NOT currently exposed as Vdp2RamRender is safe because that slot is two
+   dispatches old, which the join's bounded wait guarantees has already retired. Two independent
+   dirty-bitmaps, one per slot, for the same reason as vdp1.cpp's v1_snap_dirty[2][] -- a write marks
+   BOTH, since each slot tracks its own backlog since IT was last refreshed. */
 #define V2SNAP_PAGES 128
-static u8 *Vdp2RamSnap = NULL;
-static u8 v2snap_dirty[V2SNAP_PAGES];
-static int v2snap_all = 1;
+static u8 *Vdp2RamSnap[2] = { NULL, NULL };
+static int Vdp2RamSnapCur = 0;   /* which slot Vdp2RamRender currently exposes */
+static u8 v2snap_dirty[2][V2SNAP_PAGES];
+static int v2snap_all[2] = { 1, 1 };
 /* Set by the VDP1 PTMR=1 write (vdp1.cpp); see the VOUT dispatch in Vdp2HBlankOUT. */
 extern "C" { volatile int g_ptmr_this_frame = 0; }
 
@@ -97,8 +104,11 @@ Vdp2 Vdp2Lines[270];
    (depth effects). With the VBlank-IN decoupling the render thread would read lines that the
    emulation thread is already overwriting for the next frame, showing up as a black seam
    between two layers. */
-static Vdp2 Vdp2LinesSnap[270];
+/* Two buffers, alternating -- same bounded-depth-1 reasoning as Vdp2RamSnap[]/Vdp1RamSnap[] above:
+   a single buffer is only safe when the join fully drains, which it no longer does. */
+static Vdp2 Vdp2LinesSnap[2][270];
 Vdp2 * Vdp2LinesRender = Vdp2Lines;   /* points to the live data or the snapshot */
+static int Vdp2LinesSnapCur = 0;   /* which slot Vdp2LinesRender currently exposes (when snapshotting) */
 static int g_v2snap = -1;
 
 /* TVMD as of VBlank-IN, before the game's VBlank routine. With the decoupled VBlank-IN the renderer
@@ -117,8 +127,10 @@ extern "C" void Vdp2LinesSnapshot(void) {
     g_v2snap = 1;   /* fixed on */
   }
   if (!g_v2snap) { Vdp2LinesRender = Vdp2Lines; return; }
-  memcpy(Vdp2LinesSnap, Vdp2Lines, sizeof(Vdp2LinesSnap));
-  Vdp2LinesRender = Vdp2LinesSnap;
+  const int next = Vdp2LinesSnapCur ^ 1;
+  memcpy(Vdp2LinesSnap[next], Vdp2Lines, sizeof(Vdp2LinesSnap[next]));
+  Vdp2LinesRender = Vdp2LinesSnap[next];
+  Vdp2LinesSnapCur = next;
 }
 
 
@@ -263,16 +275,25 @@ static void Vdp1MarkRenderRetired(void) {
   pthread_mutex_unlock(&vdp1_join_mtx);
 }
 
+/* VERSION-1.1-GOALS.txt item 31: changed from a full drain (retired >= dispatched, zero outstanding
+   allowed) to a bounded depth of 1 (at most one outstanding, unretired dispatch allowed). This is what
+   makes the relaxed wait actually safe: Vdp1RamSnap[]/Vdp2RamSnap[]/Vdp2LinesSnap[] (vdp1.cpp, vdp2.cpp)
+   are now double-buffered specifically to match this bound -- the slot about to be overwritten is always
+   the one from two dispatches ago, which this condition guarantees has already retired. Changing this one
+   wait condition affects all three call sites that share these counters (the VIN-time gated call, the
+   VOUT-time unconditional call, and vdp1.cpp's direct-draw path) consistently -- no more picking which
+   site to skip, which is what produced items 22-23's bursty stutter. */
+#define VDP1_JOIN_MAX_OUTSTANDING 1
 static void Vdp1JoinPendingRenders(void) {
   for (int i = 0; i < 2000; i++) {
-    if (vdp1_ev_retired.load(std::memory_order_acquire) >=
-        vdp1_ev_dispatched.load(std::memory_order_relaxed)) {
+    if (vdp1_ev_dispatched.load(std::memory_order_relaxed) -
+        vdp1_ev_retired.load(std::memory_order_acquire) <= VDP1_JOIN_MAX_OUTSTANDING) {
       return;
     }
   }
   pthread_mutex_lock(&vdp1_join_mtx);
-  while (vdp1_ev_retired.load(std::memory_order_acquire) <
-         vdp1_ev_dispatched.load(std::memory_order_relaxed)) {
+  while (vdp1_ev_dispatched.load(std::memory_order_relaxed) -
+         vdp1_ev_retired.load(std::memory_order_acquire) > VDP1_JOIN_MAX_OUTSTANDING) {
     pthread_cond_wait(&vdp1_join_cv, &vdp1_join_mtx);
   }
   pthread_mutex_unlock(&vdp1_join_mtx);
@@ -337,7 +358,7 @@ u32 v2_flush_seq;
 
 void Vdp2TexStampFlush(void) {
   v2_flush_seq = ++v2_wseq;
-  v2snap_all = 1;   /* VRAM replaced wholesale (reset, state load): copy everything at the next dispatch */
+  v2snap_all[0] = v2snap_all[1] = 1;   /* VRAM replaced wholesale (reset, state load): copy everything at the next dispatch */
 }
 
 static inline void Vdp2MarkVramWrite(u32 addr, u32 size) {
@@ -364,9 +385,9 @@ extern "C" void Vdp2RamBlockWritten(u32 addr, u32 bytes) {
   while (rest > 0) {
     u32 page_end = (a | 0xFFF) + 1;
     u32 n = page_end - a; if (n > rest) n = rest;
-    if (a < 0x20000) A0_Updated = 1; else if (a < 0x40000) A1_Updated = 1; else if (a < 0x60000) B0_Updated = 1; else B1_Updated = 1;
+    if (a < 0x20000) __atomic_store_n(&A0_Updated, 1, __ATOMIC_RELEASE); else if (a < 0x40000) __atomic_store_n(&A1_Updated, 1, __ATOMIC_RELEASE); else if (a < 0x60000) __atomic_store_n(&B0_Updated, 1, __ATOMIC_RELEASE); else __atomic_store_n(&B1_Updated, 1, __ATOMIC_RELEASE);
     Vdp2MarkVramWrite(a, n);
-    v2snap_dirty[a >> 12] = 1;
+    v2snap_dirty[0][a >> 12] = 1; v2snap_dirty[1][a >> 12] = 1;
     rest -= n; a = (a + n) & 0x7FFFF;
   }
 }
@@ -375,27 +396,29 @@ extern "C" void Vdp2RamBlockWritten(u32 addr, u32 bytes) {
    so no render reads the snapshot meanwhile. Every copied page gets a new texture cache stamp: otherwise a tile written
    after the previous dispatch would have been decoded from the old copy and kept as fresh. */
 static void Vdp2RamSnapshot(void) {
-  if (Vdp2RamSnap == NULL || Vdp2Ram == NULL) return;
-  if (v2snap_all) {
-    memcpy(Vdp2RamSnap, Vdp2Ram, 0x80000);
-    memset(v2snap_dirty, 0, sizeof(v2snap_dirty));
-    v2snap_all = 0;
+  if (Vdp2RamSnap[0] == NULL || Vdp2RamSnap[1] == NULL || Vdp2Ram == NULL) return;
+  const int next = Vdp2RamSnapCur ^ 1;
+  if (v2snap_all[next]) {
+    memcpy(Vdp2RamSnap[next], Vdp2Ram, 0x80000);
+    memset(v2snap_dirty[next], 0, sizeof(v2snap_dirty[next]));
+    v2snap_all[next] = 0;
     for (u32 p = 0; p < V2SNAP_PAGES; p++) Vdp2MarkVramWrite(p << 12, 0x1000);
   } else {
     u32 i = 0;
     for (;;) {
       if (i >= V2SNAP_PAGES) break;
-      if (!v2snap_dirty[i]) { i++; continue; }
+      if (!v2snap_dirty[next][i]) { i++; continue; }
       u32 a0 = i;
       for (;;) {
-        if (i >= V2SNAP_PAGES || !v2snap_dirty[i]) break;
-        v2snap_dirty[i] = 0; i++;
+        if (i >= V2SNAP_PAGES || !v2snap_dirty[next][i]) break;
+        v2snap_dirty[next][i] = 0; i++;
       }
-      memcpy(Vdp2RamSnap + (a0 << 12), Vdp2Ram + (a0 << 12), (size_t)(i - a0) << 12);
+      memcpy(Vdp2RamSnap[next] + (a0 << 12), Vdp2Ram + (a0 << 12), (size_t)(i - a0) << 12);
       for (u32 p = a0; p < i; p++) Vdp2MarkVramWrite(p << 12, 0x1000);
     }
   }
-  Vdp2RamRender = Vdp2RamSnap;
+  Vdp2RamRender = Vdp2RamSnap[next];
+  Vdp2RamSnapCur = next;
 }
 
 //#define VRAM_WRITE_CHECK 1
@@ -413,21 +436,21 @@ void FASTCALL Vdp2RamWriteByte(u32 addr, u8 val) {
      prelinev = yabsys.LineCount;
    }
 #endif
-   if (A0_Updated == 0 && addr >= 0 && addr < 0x20000){
-     A0_Updated = 1;
+   if (__atomic_load_n(&A0_Updated, __ATOMIC_RELAXED) == 0 && addr >= 0 && addr < 0x20000){
+     __atomic_store_n(&A0_Updated, 1, __ATOMIC_RELEASE);
    }
-   else if (A1_Updated == 0 &&  addr >= 0x20000 && addr < 0x40000){
-     A1_Updated = 1;
+   else if (__atomic_load_n(&A1_Updated, __ATOMIC_RELAXED) == 0 &&  addr >= 0x20000 && addr < 0x40000){
+     __atomic_store_n(&A1_Updated, 1, __ATOMIC_RELEASE);
    }
-   else if (B0_Updated == 0 && addr >= 0x40000 && addr < 0x60000){
-     B0_Updated = 1;
+   else if (__atomic_load_n(&B0_Updated, __ATOMIC_RELAXED) == 0 && addr >= 0x40000 && addr < 0x60000){
+     __atomic_store_n(&B0_Updated, 1, __ATOMIC_RELEASE);
    }
-   else if (B1_Updated == 0 && addr >= 0x60000 && addr < 0x80000){
-     B1_Updated = 1;
+   else if (__atomic_load_n(&B1_Updated, __ATOMIC_RELAXED) == 0 && addr >= 0x60000 && addr < 0x80000){
+     __atomic_store_n(&B1_Updated, 1, __ATOMIC_RELEASE);
    }
 
    Vdp2MarkVramWrite(addr, 1);
-   v2snap_dirty[addr >> 12] = 1;
+   v2snap_dirty[0][addr >> 12] = 1; v2snap_dirty[1][addr >> 12] = 1;
    T1WriteByte(Vdp2Ram, addr, val);
 }
 
@@ -444,21 +467,22 @@ void FASTCALL Vdp2RamWriteWord(u32 addr, u16 val) {
      prelinev = yabsys.LineCount;
    }
 #endif
-   if (A0_Updated == 0 && addr >= 0 && addr < 0x20000){
-     A0_Updated = 1;
+   if (__atomic_load_n(&A0_Updated, __ATOMIC_RELAXED) == 0 && addr >= 0 && addr < 0x20000){
+     __atomic_store_n(&A0_Updated, 1, __ATOMIC_RELEASE);
    }
-   else if (A1_Updated == 0 && addr >= 0x20000 && addr < 0x40000){
-     A1_Updated = 1;
+   else if (__atomic_load_n(&A1_Updated, __ATOMIC_RELAXED) == 0 && addr >= 0x20000 && addr < 0x40000){
+     __atomic_store_n(&A1_Updated, 1, __ATOMIC_RELEASE);
    }
-   else if (B0_Updated == 0 && addr >= 0x40000 && addr < 0x60000){
-     B0_Updated = 1;
+   else if (__atomic_load_n(&B0_Updated, __ATOMIC_RELAXED) == 0 && addr >= 0x40000 && addr < 0x60000){
+     __atomic_store_n(&B0_Updated, 1, __ATOMIC_RELEASE);
    }
-   else if (B1_Updated == 0 && addr >= 0x60000 && addr < 0x80000){
-     B1_Updated = 1;
+   else if (__atomic_load_n(&B1_Updated, __ATOMIC_RELAXED) == 0 && addr >= 0x60000 && addr < 0x80000){
+     __atomic_store_n(&B1_Updated, 1, __ATOMIC_RELEASE);
    }
 
    Vdp2MarkVramWrite(addr, 2);
-   v2snap_dirty[addr >> 12] = 1; v2snap_dirty[((addr + 1) & 0x7FFFF) >> 12] = 1;
+   v2snap_dirty[0][addr >> 12] = 1; v2snap_dirty[0][((addr + 1) & 0x7FFFF) >> 12] = 1;
+   v2snap_dirty[1][addr >> 12] = 1; v2snap_dirty[1][((addr + 1) & 0x7FFFF) >> 12] = 1;
    T1WriteWord(Vdp2Ram, addr, val);
 }
 
@@ -475,21 +499,22 @@ void FASTCALL Vdp2RamWriteLong(u32 addr, u32 val) {
     prelinev = yabsys.LineCount;
   }
 #endif
-  if (A0_Updated == 0 && addr >= 0 && addr < 0x20000){
-     A0_Updated = 1;
+  if (__atomic_load_n(&A0_Updated, __ATOMIC_RELAXED) == 0 && addr >= 0 && addr < 0x20000){
+     __atomic_store_n(&A0_Updated, 1, __ATOMIC_RELEASE);
    }
-   else if (A1_Updated == 0 && addr >= 0x20000 && addr < 0x40000){
-     A1_Updated = 1;
+   else if (__atomic_load_n(&A1_Updated, __ATOMIC_RELAXED) == 0 && addr >= 0x20000 && addr < 0x40000){
+     __atomic_store_n(&A1_Updated, 1, __ATOMIC_RELEASE);
    }
-   else if (B0_Updated == 0 && addr >= 0x40000 && addr < 0x60000){
-     B0_Updated = 1;
+   else if (__atomic_load_n(&B0_Updated, __ATOMIC_RELAXED) == 0 && addr >= 0x40000 && addr < 0x60000){
+     __atomic_store_n(&B0_Updated, 1, __ATOMIC_RELEASE);
    }
-   else if (B1_Updated == 0 && addr >= 0x60000 && addr < 0x80000){
-     B1_Updated = 1;
+   else if (__atomic_load_n(&B1_Updated, __ATOMIC_RELAXED) == 0 && addr >= 0x60000 && addr < 0x80000){
+     __atomic_store_n(&B1_Updated, 1, __ATOMIC_RELEASE);
    }
 
    Vdp2MarkVramWrite(addr, 4);
-   v2snap_dirty[addr >> 12] = 1; v2snap_dirty[((addr + 3) & 0x7FFFF) >> 12] = 1;
+   v2snap_dirty[0][addr >> 12] = 1; v2snap_dirty[0][((addr + 3) & 0x7FFFF) >> 12] = 1;
+   v2snap_dirty[1][addr >> 12] = 1; v2snap_dirty[1][((addr + 3) & 0x7FFFF) >> 12] = 1;
    T1WriteLong(Vdp2Ram, addr, val);
 }
 
@@ -599,9 +624,11 @@ int Vdp2Init(void) {
       return -1;
 
    Vdp2RamRender = Vdp2Ram;   /* until the first dispatch */
-   if (Vdp2RamSnap == NULL && (Vdp2RamSnap = T1MemoryInit(0x80000)) == NULL)
+   if (Vdp2RamSnap[0] == NULL && (Vdp2RamSnap[0] = T1MemoryInit(0x80000)) == NULL)
       return -1;
-   v2snap_all = 1;
+   if (Vdp2RamSnap[1] == NULL && (Vdp2RamSnap[1] = T1MemoryInit(0x80000)) == NULL)
+      return -1;
+   v2snap_all[0] = v2snap_all[1] = 1;
 
    if ((Vdp2ColorRam = T2MemoryInit(0x1000)) == NULL)
       return -1;
@@ -650,9 +677,12 @@ void Vdp2DeInit(void) {
 
    Vdp2RamRender = NULL;
 
-   if (Vdp2RamSnap)
-      T1MemoryDeInit(Vdp2RamSnap);
-   Vdp2RamSnap = NULL;
+   if (Vdp2RamSnap[0])
+      T1MemoryDeInit(Vdp2RamSnap[0]);
+   Vdp2RamSnap[0] = NULL;
+   if (Vdp2RamSnap[1])
+      T1MemoryDeInit(Vdp2RamSnap[1]);
+   Vdp2RamSnap[1] = NULL;
 
    if (Vdp2Ram)
       T1MemoryDeInit(Vdp2Ram);
@@ -1176,14 +1206,29 @@ void Vdp2VBlankIN(void) {
     /* Both joins BLOCK on the render thread. Timed separately so VDP2's share
        of the frame can be split into work vs waiting. */
     PERF_TIME(PerfAddJoinVinNs, Vdp2JoinPendingVIN());
-    /* Wait until the backgrounds are drawn BEFORE the VBlank interrupt reaches the game. The game's
-       VBlank routine writes scroll registers and line scroll tables and DMAs new data into VDP2 VRAM;
-       if the render thread reads the tables line by line meanwhile, black bands appear during movement.
-       VDP2 RAM writes do not take VdpLockVram(), so the lock does not protect VDP2. This wait ends
-       with Vdp1MarkRenderRetired() after Vdp2DrawScreens and does not include Vdp2DrawEnd,
-       frameSkipAndLimit or Sync. This join is the only protection of the line scroll tables against
-       the reading render thread; do not remove it. */
-    PERF_TIME(PerfAddJoinRenderNs, Vdp1JoinPendingRenders());   /* correctness join */
+    /* Historically: wait until the backgrounds are drawn BEFORE the VBlank interrupt reaches the game, because
+       the render thread used to read live Vdp2Ram/Vdp1Ram (scroll tables, sprite command lists) directly, and the
+       game's VBlank routine writes exactly that data right after this point. As of VERSION-1.1-GOALS.txt items
+       20-21, the CPU renderer reads ONLY Vdp2RamRender/Vdp1RamRender (the VOUT-time snapshot), never live memory,
+       so this join is no longer the only thing protecting that data -- the existing VOUT-time join (this file,
+       Vdp1JoinPendingRenders() inside the VOUT dispatch, "guards the single VDP1 snapshot buffer") already bounds
+       how far the emulation thread can run ahead before the next snapshot, the same depth-1 pattern as the shipped
+       VDP1 "two frame sets". Gated behind YABA_VK_SKIPVINJOIN=1 (rig-only) to measure the real benefit; never
+       removed unconditionally without a device-measured result first. */
+    {
+      static int skip_vin_join = -1;
+      /* VERSION-1.1-GOALS.txt item 22: device-tested 2026-11-23 (VF2, join-skip-by-default build). joinrender_us
+         went to 0 as intended, but joinvin_us (a separate, untouched join a few lines below Vdp2JoinPendingVIN())
+         picked up the SAME backpressure and rose to ~6.6ms mean / 19.7ms max, with real exec_us stutter spikes
+         (one 122ms, several 30-45ms) -- user-visible dropped frames. The VIN join's frequent, even pacing between
+         the two threads was doing real work the rig's lighter render load never exposed; removing it let the
+         emulation thread run ahead in bursts instead. Defaults OFF again; YABA_VK_SKIPVINJOIN=1 to re-enable for
+         further investigation (rig-only, not for a device build until the bursting is addressed). */
+      if (skip_vin_join < 0) { const char * e = getenv("YABA_VK_SKIPVINJOIN"); skip_vin_join = (e && e[0] == '1') ? 1 : 0; }
+      if (!skip_vin_join) {
+        PERF_TIME(PerfAddJoinRenderNs, Vdp1JoinPendingRenders());   /* correctness join */
+      }
+    }
     g_tvmd_vin = Vdp2Regs->TVMD;   /* state before the game's VBlank routine */
     g_tvmd_vin_valid = 1;
     Vdp2Regs->TVSTAT |= 0x0008;
@@ -1259,67 +1304,67 @@ void Vdp2HBlankOUT(void) {
 
 
     if ((Vdp2Lines[0].BGON & 0x01) != (Vdp2Lines[yabsys.LineCount].BGON & 0x01)){
-      *Vdp2External.perline_alpha |= 0x1;
+      __atomic_fetch_or(Vdp2External.perline_alpha, (0x1), __ATOMIC_RELAXED);
     }
     else if ((Vdp2Lines[0].CCRNA & 0x00FF) != (Vdp2Lines[yabsys.LineCount].CCRNA & 0x00FF)){
-      *Vdp2External.perline_alpha |= 0x1;
+      __atomic_fetch_or(Vdp2External.perline_alpha, (0x1), __ATOMIC_RELAXED);
     }
 
     if ((Vdp2Lines[0].BGON & 0x02) != (Vdp2Lines[yabsys.LineCount].BGON & 0x02)){
-      *Vdp2External.perline_alpha |= 0x2;
+      __atomic_fetch_or(Vdp2External.perline_alpha, (0x2), __ATOMIC_RELAXED);
     }
     else if ((Vdp2Lines[0].CCRNA & 0xFF00) != (Vdp2Lines[yabsys.LineCount].CCRNA & 0xFF00)){
-      *Vdp2External.perline_alpha |= 0x2;
+      __atomic_fetch_or(Vdp2External.perline_alpha, (0x2), __ATOMIC_RELAXED);
     }
 
     if ((Vdp2Lines[0].BGON & 0x04) != (Vdp2Lines[yabsys.LineCount].BGON & 0x04)){
-      *Vdp2External.perline_alpha |= 0x4;
+      __atomic_fetch_or(Vdp2External.perline_alpha, (0x4), __ATOMIC_RELAXED);
     }
     else if ((Vdp2Lines[0].CCRNB & 0xFF00) != (Vdp2Lines[yabsys.LineCount].CCRNB & 0xFF00)){
-      *Vdp2External.perline_alpha |= 0x4;
+      __atomic_fetch_or(Vdp2External.perline_alpha, (0x4), __ATOMIC_RELAXED);
     }
 
     if ((Vdp2Lines[0].BGON & 0x08) != (Vdp2Lines[yabsys.LineCount].BGON & 0x08)){
-      *Vdp2External.perline_alpha |= 0x8;
+      __atomic_fetch_or(Vdp2External.perline_alpha, (0x8), __ATOMIC_RELAXED);
     }
     else if ((Vdp2Lines[0].CCRNB & 0x00FF) != (Vdp2Lines[yabsys.LineCount].CCRNB & 0x00FF)){
-      *Vdp2External.perline_alpha |= 0x8;
+      __atomic_fetch_or(Vdp2External.perline_alpha, (0x8), __ATOMIC_RELAXED);
     }
 
     if ((Vdp2Lines[0].BGON & 0x10) != (Vdp2Lines[yabsys.LineCount].BGON & 0x10)){
-      *Vdp2External.perline_alpha |= 0x10;
+      __atomic_fetch_or(Vdp2External.perline_alpha, (0x10), __ATOMIC_RELAXED);
     }
     else if (Vdp2Lines[0].CCRR != Vdp2Lines[yabsys.LineCount].CCRR){
-      *Vdp2External.perline_alpha |= 0x10;
+      __atomic_fetch_or(Vdp2External.perline_alpha, (0x10), __ATOMIC_RELAXED);
     }
 
     if (Vdp2Lines[0].COBR != Vdp2Lines[yabsys.LineCount].COBR){
 
-      *Vdp2External.perline_alpha |= Vdp2Lines[yabsys.LineCount].CLOFEN;
+      __atomic_fetch_or(Vdp2External.perline_alpha, (Vdp2Lines[yabsys.LineCount].CLOFEN), __ATOMIC_RELAXED);
     }
     if (Vdp2Lines[0].COAR != Vdp2Lines[yabsys.LineCount].COAR){
 
-      *Vdp2External.perline_alpha |= Vdp2Lines[yabsys.LineCount].CLOFEN;
+      __atomic_fetch_or(Vdp2External.perline_alpha, (Vdp2Lines[yabsys.LineCount].CLOFEN), __ATOMIC_RELAXED);
     }
 
     if (Vdp2Lines[0].CLOFSL != Vdp2Lines[yabsys.LineCount].CLOFSL) {
 
-      *Vdp2External.perline_alpha |= Vdp2Lines[yabsys.LineCount].CLOFEN;
+      __atomic_fetch_or(Vdp2External.perline_alpha, (Vdp2Lines[yabsys.LineCount].CLOFEN), __ATOMIC_RELAXED);
     }
 
     if (Vdp2Lines[0].PRISA != Vdp2Lines[yabsys.LineCount].PRISA) {
 
-      *Vdp2External.perline_alpha |= 0x40;
+      __atomic_fetch_or(Vdp2External.perline_alpha, (0x40), __ATOMIC_RELAXED);
     }
 
     if ( Vdp2Lines[0].SCYN2 != Vdp2Lines[yabsys.LineCount].SCYN2  ||  Vdp2Lines[0].SCXN2 != Vdp2Lines[yabsys.LineCount].SCXN2 ) {
 
-      *Vdp2External.perline_alpha |= 0x100;
+      __atomic_fetch_or(Vdp2External.perline_alpha, (0x100), __ATOMIC_RELAXED);
     }
 
     if ( Vdp2Lines[0].SCYN3 != Vdp2Lines[yabsys.LineCount].SCYN3  ||  Vdp2Lines[0].SCXN3 != Vdp2Lines[yabsys.LineCount].SCXN3 ) {
 
-      *Vdp2External.perline_alpha |= 0x80;
+      __atomic_fetch_or(Vdp2External.perline_alpha, (0x80), __ATOMIC_RELAXED);
     }
 
 
@@ -1994,15 +2039,20 @@ void Vdp2VBlankOUT(void) {
   //}
 
   FRAMELOG("***** VOUT %d *****", g_frame_count);
-  if (Vdp2External.perline_alpha == &Vdp2External.perline_alpha_a){
-    Vdp2External.perline_alpha = &Vdp2External.perline_alpha_b;
-    Vdp2External.perline_alpha_draw = &Vdp2External.perline_alpha_a;
-    *Vdp2External.perline_alpha = 0;
+  /* perline_alpha/perline_alpha_draw double-buffer: TSAN-confirmed data race (NiGHTS crash investigation,
+     VERSION-1.1-GOALS.txt pre-launch item 7 lead (d)) against the render thread's unsynchronised reads
+     (VIDVulkan.cpp, FramebufferRenderer.cpp). The swap publishes a whole frame's worth of relaxed-atomic
+     accumulation from Vdp2HBlankOUT (sequenced-before this release, so it synchronizes-with the render
+     thread's acquire load of perline_alpha_draw -- see those two files). */
+  if (__atomic_load_n(&Vdp2External.perline_alpha, __ATOMIC_RELAXED) == &Vdp2External.perline_alpha_a){
+    __atomic_store_n(&Vdp2External.perline_alpha, &Vdp2External.perline_alpha_b, __ATOMIC_RELAXED);
+    __atomic_store_n(&Vdp2External.perline_alpha_draw, &Vdp2External.perline_alpha_a, __ATOMIC_RELEASE);
+    __atomic_store_n(Vdp2External.perline_alpha, 0, __ATOMIC_RELAXED);
   }
   else{
-    Vdp2External.perline_alpha = &Vdp2External.perline_alpha_a;
-    Vdp2External.perline_alpha_draw = &Vdp2External.perline_alpha_b;
-    *Vdp2External.perline_alpha = 0;
+    __atomic_store_n(&Vdp2External.perline_alpha, &Vdp2External.perline_alpha_a, __ATOMIC_RELAXED);
+    __atomic_store_n(&Vdp2External.perline_alpha_draw, &Vdp2External.perline_alpha_b, __ATOMIC_RELEASE);
+    __atomic_store_n(Vdp2External.perline_alpha, 0, __ATOMIC_RELAXED);
   }
 
   if (((Vdp1Regs->TVMR >> 3) & 0x01) == 1){  // VBlank Erace (VBE1)

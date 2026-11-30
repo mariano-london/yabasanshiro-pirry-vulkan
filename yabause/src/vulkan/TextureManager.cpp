@@ -90,7 +90,11 @@ void TextureManager::reset() {
   _currentX = 0;
   _currentY = 0;
   _yMax = 0;
-  if (!_envRead) { _envRead = true; const char * e = getenv("YABA_VK_TEXPERSIST"); _persistEnv = (e != nullptr && e[0] == '1'); _pY = kTransientRows; _pYMax = kTransientRows; _pX = 0; }
+  /* Was gated behind BOTH the per-game "texcache persist" config setting (g_texcache_persist) AND this
+     undocumented env var, which nothing ever set outside the rig -- the per-game setting alone silently did
+     nothing on every real device run. YABA_VK_TEXPERSIST=0 still force-disables for rig debugging; any other
+     value (including unset) defers to the per-game config, which is the actual intended control. */
+  if (!_envRead) { _envRead = true; const char * e = getenv("YABA_VK_TEXPERSIST"); _persistEnv = !(e != nullptr && e[0] == '0'); _pY = kTransientRows; _pYMax = kTransientRows; _pX = 0; }
   const bool act = _persistAllowed && _persistEnv && g_texcache_persist != 0;
   { static int once = 0; if (once++ < 3) { printf("TEXPERSIST: reset() env=%d g_texcache_persist=%d active=%d\n", (int)_persistEnv, g_texcache_persist, (int)_persistActive); fflush(stdout); } }
   if (act != _persistActive || _flushReq) {
@@ -119,23 +123,35 @@ void TextureManager::allocate(CharTexture * output, unsigned int w, unsigned int
     g_ts_alloc++; g_ts_pixels += (unsigned long)w * h;
     { int u = g_ts_unit & 3; if (u > 2) u = 0; g_ts_u_alloc[u]++; g_ts_u_pix[u] += (unsigned long)w * h; }
     if (pers) {
-      allocateIn(_pX, _pY, _pYMax, 0xFFFFFFFFu, output, w, h, x, y);
+      /* kPersistMaxRows is a real, enforced ceiling now (see allocateIn's comment, VERSION-1.1-GOALS.txt item 35):
+         on failure, clear the persistent cache and its cursor immediately (same reset reset() does on a normal
+         flush) and retry once -- guaranteed to fit now that the area is empty, rather than growing the atlas
+         without bound. */
+      if (!allocateIn(_pX, _pY, _pYMax, kPersistMaxRows, output, w, h, x, y)) {
+        printf("TEXPERSIST: cap hit (area rows used %u of %u), flushing immediately\n", _pY, kPersistMaxRows); fflush(stdout);
+        _texCacheP.clear(); _pX = 0; _pY = kTransientRows; _pYMax = kTransientRows;
+        _pDirtyMin = 0xFFFFFFFFu; _pDirtyMax = 0;
+        allocateIn(_pX, _pY, _pYMax, kPersistMaxRows, output, w, h, x, y);
+      }
       { static int dbg = 0; if (dbg++ < 6 || (dbg % 2000) == 0) { printf("TEXPERSIST: palloc #%d w %u h %u -> x %u y %u (cursor %u,%u ymax %u, atlas %ux%u)\n", dbg, w, h, *x, *y, _pX, _pY, _pYMax, _width, _height); fflush(stdout); } }
       const unsigned int top = *y, bot = *y + h;
       if (top < _pDirtyMin) _pDirtyMin = top;
       if (bot > _pDirtyMax) _pDirtyMax = bot;
-      if (_pY > 3000) _flushReq = true;
       g_ts_prows = _pY; g_ts_hgt = _height;
     } else {
       /* transient: the band above the persistent area; if one frame needs more than the band, spill into the persistent area
          (reclaimed at the next flush). */
       if (_yMax + h > kTransientRows || w > _width) {
         g_ts_spill++;
-        allocateIn(_pX, _pY, _pYMax, 0xFFFFFFFFu, output, w, h, x, y);
+        if (!allocateIn(_pX, _pY, _pYMax, kPersistMaxRows, output, w, h, x, y)) {
+          printf("TEXPERSIST: cap hit (area rows used %u of %u), flushing immediately\n", _pY, kPersistMaxRows); fflush(stdout);
+          _texCacheP.clear(); _pX = 0; _pY = kTransientRows; _pYMax = kTransientRows;
+          _pDirtyMin = 0xFFFFFFFFu; _pDirtyMax = 0;
+          allocateIn(_pX, _pY, _pYMax, kPersistMaxRows, output, w, h, x, y);
+        }
         const unsigned int top = *y, bot = *y + h;
         if (top < _pDirtyMin) _pDirtyMin = top;
         if (bot > _pDirtyMax) _pDirtyMax = bot;
-        if (_pY > 3000) _flushReq = true;
       } else {
         allocateIn(_currentX, _currentY, _yMax, kTransientRows, output, w, h, x, y);
       }
@@ -176,19 +192,28 @@ void TextureManager::allocate(CharTexture * output, unsigned int w, unsigned int
   }
 }
 
-void TextureManager::allocateIn(unsigned int & cx, unsigned int & cy, unsigned int & ymax, unsigned int rowLimit,
+bool TextureManager::allocateIn(unsigned int & cx, unsigned int & cy, unsigned int & ymax, unsigned int rowLimit,
                                 CharTexture * output, unsigned int w, unsigned int h, unsigned int * x, unsigned int * y) {
-  (void)rowLimit;
   for (;;) {
     if (_width < w) { this->realloc(w, _height); continue; }
-    if ((_height - cy) < h) { this->realloc(_width, _height + 512); continue; }
+    if ((_height - cy) < h) {
+      /* Growing the atlas is real, unreclaimed memory (2026-11-24: an earlier version of this check did not
+         exist at all -- unconditional, unbounded growth here, compounded by one atlas per frame set, ran this
+         device's RAM out during a real long VF2 session and froze the whole handheld, not just the app;
+         see VERSION-1.1-GOALS.txt item 35). rowLimit is an actual enforced cap now, not advisory: refuse to
+         grow past it and let the caller fall back to not caching this tile, rather than growing forever. */
+      const unsigned int grown = _height + 512;
+      if (grown > rowLimit) return false;
+      this->realloc(_width, grown);
+      continue;
+    }
     if ((_width - cx) >= w) {
       *x = cx; *y = cy;
       output->w = _width - w;
       output->textdata = _texture + cy * _width + cx;
       cx += w;
       if ((cy + h) > ymax) ymax = cy + h;
-      return;
+      return true;
     }
     cx = 0; cy = ymax;
   }

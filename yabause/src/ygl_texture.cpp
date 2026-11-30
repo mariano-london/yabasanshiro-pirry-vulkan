@@ -569,7 +569,7 @@ const char prg_rbg_getcolor_8bpp[] =
 "  uint dot = 0u;\n"
 "  uint cramindex = 0u;\n"
 "  float alpha = alpha_;\n"
-"  uint dotaddr = charaddr + uint((y*cellw)+x);\n"
+"  uint dotaddr = ((charaddr + uint((y*cellw)+x)) & 0x7FFFFu);\n"
 "  dot = vram[ dotaddr >> 2];\n"
 "  if( (dotaddr & 0x3u) == 0u ) dot >>= 0;\n"
 "  else if( (dotaddr & 0x3u) == 1u ) dot >>= 8;\n"
@@ -615,7 +615,7 @@ const char prg_rbg_getcolor_16bpp_palette[] =
 "  uint dot = 0u;\n"
 "  uint cramindex = 0u;\n"
 "  float alpha = alpha_;\n"
-"  uint dotaddr = charaddr + uint((y*cellw)+x) * 2u;\n"
+"  uint dotaddr = ((charaddr + uint((y*cellw)+x) * 2u) & 0x7FFFFu);\n"
 "  dot = vram[dotaddr>>2]; \n"
 "  if( (dotaddr & 0x02u) != 0u ) { dot >>= 16; } \n"
 "  dot = (((dot) >> 8 & 0xFF) | ((dot) & 0xFF) << 8);\n"
@@ -631,7 +631,7 @@ const char prg_rbg_getcolor_16bpp_rbg[] =
 "  uint dot = 0u;\n"
 "  uint cramindex = 0u;\n"
 "  float alpha = alpha_;\n"
-"  uint dotaddr = charaddr + uint((y*cellw)+x) * 2u;\n"
+"  uint dotaddr = ((charaddr + uint((y*cellw)+x) * 2u) & 0x7FFFFu);\n"
 "  dot = vram[dotaddr>>2]; \n"
 "  if( (dotaddr & 0x02u) != 0u ) { dot >>= 16; } \n"
 "  dot = (((dot >> 8) & 0xFFu) | ((dot) & 0xFFu) << 8);\n"
@@ -647,7 +647,7 @@ const char prg_rbg_getcolor_32bpp_rbg[] =
 "  uint dot = 0u;\n"
 "  uint cramindex = 0u;\n"
 "  float alpha = alpha_;\n"
-"  uint dotaddr = charaddr + uint((y*cellw)+x) * 4u;\n"
+"  uint dotaddr = ((charaddr + uint((y*cellw)+x) * 4u) & 0x7FFFFu);\n"
 "  dot = vram[dotaddr>>2]; \n"
 "  dot = ((dot&0xFF000000u) >> 24 | ((dot >> 8) & 0xFF00u) | ((dot) & 0xFF00u) << 8 | (dot&0x000000FFu) << 24);\n"
 "  if ( (dot&0x80000000u) == 0u && transparencyenable != 0 ) { \n"
@@ -4311,9 +4311,95 @@ void RBGGeneratorVulkan::update(VIDVulkan::RBGDrawInfo * rbg, const vdp2rotation
     d.unmapMemory(ssbo_window_.mem);
   }
 
-  data = d.mapMemory(ssbo_vram_.mem, 0, 0x80000);
-  memcpy(data, Vdp2RamRender, 0x80000);
-  d.unmapMemory(ssbo_vram_.mem);
+  /* yabasanshiro-pirry-vulkan: copy only the VDP2 RAM pages that actually changed since the last time THIS instance's ssbo_vram_ was
+     written (measured: in steady gameplay only ~2% of the 512 KB changes frame to frame; this was an unconditional full copy before).
+     v2_page_seq[128] (4 KB pages, vdp2.cpp) is the existing write-generation tracker, bumped on every VDP2 RAM write. vramUploadedSeq_ is
+     a per-instance MEMBER (RBGGeneratorVulkan.h), not a function-local static: there are two RBGGeneratorVulkan instances (one per frame
+     set, VIDVulkan.h FrameSet::rbg), each with its own physical ssbo_vram_ buffer, so each needs its own shadow of what is actually in its
+     buffer right now; a shared shadow would wrongly apply instance A's "what changed" to instance B's older contents. This function runs
+     fully synchronously (the fence wait below returns before the next call), so the CPU is never writing into a buffer the GPU might still
+     be reading. YABA_VK_RBGCOPY=0 forces the old unconditional full copy, for an A/B comparison. */
+  static int rbgCopyMode = -1;
+  if (rbgCopyMode < 0) { const char * e = getenv("YABA_VK_RBGCOPY"); rbgCopyMode = (e && e[0] == '0') ? 0 : 1; }
+
+  {
+    static long long sumChanged = 0, sumCalls = 0, lastPrint = 0;
+    int changed = 0;
+    for (int i = 0; i < 128; i++) {
+      const u32 s = __atomic_load_n(&v2_page_seq[i], __ATOMIC_ACQUIRE);
+      if (s != vramUploadedSeq_[i] || vramFirstUpload_) changed++;
+    }
+    sumChanged += changed; sumCalls++;
+    const long long now = PerfNowNs();
+    if (lastPrint == 0) lastPrint = now;
+    if (now - lastPrint >= 10000000000LL) {
+      const double avgChanged = sumCalls ? (double)sumChanged / sumCalls : 0.0;
+      fprintf(stderr, "RBGVRAMSTAT: mode %s | calls/10s %lld | avg pages copied %.1f/128 (%.1f KB of 512 KB, %.0f%%)\n",
+              rbgCopyMode ? "dirty-page" : "full", sumCalls, avgChanged, avgChanged * 4.0, sumCalls ? 100.0 * avgChanged / 128.0 : 0.0);
+      fflush(stderr);
+      sumChanged = sumCalls = 0; lastPrint = now;
+    }
+  }
+
+  {
+    /* Wall-clock cost of this map+copy+unmap (same accumulate-and-print-every-10s pattern as RBGVRAMSTAT above / VKTAGSTAT in Shared.cpp). */
+    static long long sumNs = 0, sumCalls2 = 0, lastPrint2 = 0;
+    const long long t0 = PerfNowNs();
+    data = d.mapMemory(ssbo_vram_.mem, 0, 0x80000);
+
+    if (!rbgCopyMode || vramFirstUpload_) {
+      memcpy(data, Vdp2RamRender, 0x80000);
+      for (int i = 0; i < 128; i++) vramUploadedSeq_[i] = __atomic_load_n(&v2_page_seq[i], __ATOMIC_ACQUIRE);
+      vramFirstUpload_ = false;
+    } else {
+      /* Coalesce runs of consecutive changed pages into one memcpy each, so a handful of scattered 4 KB pages does not turn into
+         up to 128 tiny calls. */
+      int i = 0;
+      while (i < 128) {
+        const u32 s = __atomic_load_n(&v2_page_seq[i], __ATOMIC_ACQUIRE);
+        if (s == vramUploadedSeq_[i]) { i++; continue; }
+        int j = i;
+        while (j < 128) {
+          const u32 sj = __atomic_load_n(&v2_page_seq[j], __ATOMIC_ACQUIRE);
+          if (sj == vramUploadedSeq_[j]) break;
+          vramUploadedSeq_[j] = sj;
+          j++;
+        }
+        memcpy((char *)data + i * 0x1000, Vdp2RamRender + i * 0x1000, (j - i) * 0x1000);
+        i = j;
+      }
+    }
+
+    /* Correctness check (YABA_VK_RBGCOPY_VERIFY=1): the mapped buffer must now hold exactly the same 512 KB as Vdp2RamRender, in both
+       copy modes. Checked here, before unmap, so it compares what the GPU will actually read, not a second read-back. Rendered-frame
+       comparison is not a valid check for this specific change (an unrelated adaptive-quality system, saturation/idle_skips, legitimately
+       renders different detail when the CPU has more or less headroom, which this change alters), so this checks the copied bytes
+       directly instead. */
+    {
+      static int verify = -1;
+      if (verify < 0) { const char * e = getenv("YABA_VK_RBGCOPY_VERIFY"); verify = (e && e[0] == '1') ? 1 : 0; }
+      if (verify) {
+        if (memcmp(data, Vdp2RamRender, 0x80000) != 0) {
+          int firstPage = -1;
+          for (int p = 0; p < 128 && firstPage < 0; p++)
+            if (memcmp((char *)data + p * 0x1000, Vdp2RamRender + p * 0x1000, 0x1000) != 0) firstPage = p;
+          fprintf(stderr, "RBGCOPYVERIFY: MISMATCH mode %s, first bad page %d\n", rbgCopyMode ? "dirty-page" : "full", firstPage);
+          fflush(stderr);
+        }
+      }
+    }
+
+    d.unmapMemory(ssbo_vram_.mem);
+    const long long t1 = PerfNowNs();
+    sumNs += (t1 - t0); sumCalls2++;
+    if (lastPrint2 == 0) lastPrint2 = t1;
+    if (t1 - lastPrint2 >= 10000000000LL) {
+      fprintf(stderr, "RBGVRAMTIME: mode %s | calls/10s %lld | avg map+copy+unmap %.3f ms/call\n",
+              rbgCopyMode ? "dirty-page" : "full", sumCalls2, sumCalls2 ? (double)sumNs / sumCalls2 / 1e6 : 0.0);
+      fflush(stderr);
+      sumNs = sumCalls2 = 0; lastPrint2 = t1;
+    }
+  }
 
   if (rbg->info.specialcolormode == 3 || paraa.k_mem_type != 0 || parab.k_mem_type != 0) {
     data = d.mapMemory(ssbo_cram_.mem, 0, 0x1000);
@@ -4369,6 +4455,40 @@ void RBGGeneratorVulkan::update(VIDVulkan::RBGDrawInfo * rbg, const vdp2rotation
                  (int)rbg->info.planew, (int)rbg->info.pagewh, (int)rbg->info.patternwh, (int)rbg->info.hres_shift,
                  (int)rbg->info.paladdr, (int)rbg->info.specialcolormode, (int)(rbg->info.pWinInfo != nullptr),
                  (int)paraa.k_mem_type, (int)parab.k_mem_type);
+
+  /* The RBG{...} note above never covered the actual rotation-matrix/coefficient values this function just mapped
+     into rbgUniform and uploaded to the compute shader -- exactly the data the crash message ("right after it
+     uploads its parameters") points at, and the one thing the existing per-layer vertex/index sanity checks
+     (nonfinite/huge/badidx, logged separately per 2D layer) do not reach, since RBG0 has no vertex buffer of its
+     own. Added 2026-11-23 (NiGHTS crash investigation, VERSION-1.1-GOALS.txt item 26) after two confirmed,
+     TSAN-caught races were fixed without changing the crash at all: logs every float the shader reads (NaN/Inf/huge
+     magnitude flagged) and every VRAM address it reads (PlaneAddrv[16], coeftbladdr; flagged if outside VDP2 RAM's
+     0x80000 bytes), for both rotation parameter sets, every frame, visible in the next crash's flight recorder. */
+  {
+    auto checkPara = [](const vdp2rotationparameter_struct & p, int * badFloat, int * badAddr) {
+      const float vals[] = { p.Xst,p.Yst,p.Zst,p.deltaXst,p.deltaYst,p.deltaX,p.deltaY,p.A,p.B,p.C,p.D,p.E,p.F,
+                              p.Px,p.Py,p.Pz,p.Cx,p.Cy,p.Cz,p.Mx,p.My,p.kx,p.ky,p.KAst,p.deltaKAst,p.deltaKAx };
+      for (float v : vals) if (!isfinite(v) || fabsf(v) > 1.0e6f) (*badFloat)++;
+      for (int i = 0; i < 16; i++) if (p.PlaneAddrv[i] >= 0x80000) (*badAddr)++;
+      if (p.coefenab && p.coeftbladdr >= 0x80000) (*badAddr)++;
+    };
+    int badFloatA = 0, badAddrA = 0, badFloatB = 0, badAddrB = 0;
+    checkPara(paraa, &badFloatA, &badAddrA);
+    checkPara(parab, &badFloatB, &badAddrB);
+    YabaFlightNote("RBGparam A{Xst=%.1f Yst=%.1f Zst=%.1f A=%.3f B=%.3f C=%.3f D=%.3f E=%.3f F=%.3f "
+                   "Px=%.1f Py=%.1f Cx=%.1f Cy=%.1f coefenab=%d coeftbladdr=%06X badFloat=%d badAddr=%d} "
+                   "B{Xst=%.1f Yst=%.1f coefenab=%d coeftbladdr=%06X badFloat=%d badAddr=%d} ",
+                   (double)paraa.Xst, (double)paraa.Yst, (double)paraa.Zst, (double)paraa.A, (double)paraa.B,
+                   (double)paraa.C, (double)paraa.D, (double)paraa.E, (double)paraa.F,
+                   (double)paraa.Px, (double)paraa.Py, (double)paraa.Cx, (double)paraa.Cy,
+                   (int)paraa.coefenab, (unsigned)paraa.coeftbladdr, badFloatA, badAddrA,
+                   (double)parab.Xst, (double)parab.Yst, (int)parab.coefenab, (unsigned)parab.coeftbladdr, badFloatB, badAddrB);
+    if (badFloatA || badAddrA || badFloatB || badAddrB) {
+      fprintf(stderr, "RBGPARAM WARNING: frame has %d+%d bad floats, %d+%d out-of-range VRAM addresses "
+                      "(rotation params A/B) -- see RBGparam flight note\n", badFloatA, badFloatB, badAddrA, badAddrB);
+      fflush(stderr);
+    }
+  }
 
   /* The device-lost error of the NiGHTS crash is first reported by this call (it waits for ALL queued work, so the faulting job can be any
      earlier one). Print the flight recorder before the exception takes the process down. */

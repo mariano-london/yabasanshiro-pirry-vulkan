@@ -79,51 +79,65 @@ Vdp1JoinPendingRenders() (vdp2.cpp) runs before every dispatch, so no render is
 active while the snapshot is taken. With snapshotting off, Vdp1RamRender points
 at Vdp1Ram itself. */
 u8 * Vdp1RamRender = NULL;
-static u8 * Vdp1RamSnap = NULL;
+/* Two buffers, alternating like the proven GPU-side "two frame sets" pattern: Vdp1JoinPendingRenders()
+   (vdp2.cpp) now only guarantees the render thread is at most one dispatch behind (bounded depth 1),
+   not fully drained, so a single buffer is no longer safe -- the emulation thread could overwrite the
+   one the render thread is still reading. Writing into the OTHER slot from the one currently exposed
+   as Vdp1RamRender is safe because that slot was two dispatches ago, which the join's bounded wait
+   guarantees has already retired. */
+static u8 * Vdp1RamSnap[2] = { NULL, NULL };
+int Vdp1RenderCur = 0;   /* which slot (Vdp1RamSnap[]/Vdp1RenderTVMR[]/Vdp1RenderFBCR[]) Vdp1RamRender currently exposes */
 
 /* TVMR and FBCR determine the frame geometry (width, height, interlace; see
 vidogl.c) and are written by the SH2 and read by the renderer, so they are
 snapshotted together with the RAM. If a game changed them mid-draw the geometry
-would jump within a frame. */
+would jump within a frame. Two slots, same reason as Vdp1RamSnap[] above -- read
+with Vdp1RenderCur, the same index Vdp1RamRender was just set from. */
 int Vdp1RenderRegsValid = 0;
-u16 Vdp1RenderTVMR = 0;
-u16 Vdp1RenderFBCR = 0;
+u16 Vdp1RenderTVMR[2] = { 0, 0 };
+u16 Vdp1RenderFBCR[2] = { 0, 0 };
 
 /* Copy only what changed. Copying the full 512 KB every frame would flush the
 256 KB L2 twice. Every VDP1 write therefore marks its 4 KB page (128 pages), and
 the snapshot copies only the marked ones. Deliberately not hooked into
-Vdp1MarkVramWrite(), whose bookkeeping depends on g_texcache_persist. */
+Vdp1MarkVramWrite(), whose bookkeeping depends on g_texcache_persist.
+Two independent dirty-bitmaps, one per slot: a write marks BOTH, since each slot
+tracks its own backlog since IT was last refreshed -- under bounded-depth-1
+overlap the two slots can be at different generations (one refreshed this
+dispatch, the other one dispatch behind). */
 #define V1SNAP_PAGES 128            /* 0x80000 / 4096 */
-static u8  v1_snap_dirty[V1SNAP_PAGES];
-static int v1_snap_all = 1;        /* first snapshot: copy everything */
+static u8  v1_snap_dirty[2][V1SNAP_PAGES];
+static int v1_snap_all[2] = { 1, 1 };        /* first snapshot per slot: copy everything */
 
 /* Mark everything as changed after reset and savestate load, since Vdp1Ram is
 overwritten there without going through the write functions. */
-extern "C" void Vdp1RamSnapAllNew(void) { v1_snap_all = 1; }
+extern "C" void Vdp1RamSnapAllNew(void) { v1_snap_all[0] = v1_snap_all[1] = 1; }
 
 /* Shared by both drawing paths: the VBlank-OUT path (vdp2.cpp) and the immediate
 draw path via PTMR=1 / VDPEV_DIRECT_DRAW (further down in this file). */
 extern "C" void Vdp1RamSnapshot(void) {
-   if (Vdp1RamSnap == NULL || Vdp1Ram == NULL) return;
-   if (v1_snap_all) {
-      memcpy(Vdp1RamSnap, Vdp1Ram, 0x80000);
-      v1_snap_all = 0;
-      memset(v1_snap_dirty, 0, sizeof(v1_snap_dirty));
+   if (Vdp1RamSnap[0] == NULL || Vdp1RamSnap[1] == NULL || Vdp1Ram == NULL) return;
+   const int next = Vdp1RenderCur ^ 1;
+   if (v1_snap_all[next]) {
+      memcpy(Vdp1RamSnap[next], Vdp1Ram, 0x80000);
+      v1_snap_all[next] = 0;
+      memset(v1_snap_dirty[next], 0, sizeof(v1_snap_dirty[next]));
    } else {
 /* copy contiguous runs in one go instead of 128 separate memcpy calls */
       u32 i = 0;
       while (i < V1SNAP_PAGES) {
-         if (!v1_snap_dirty[i]) { i++; continue; }
+         if (!v1_snap_dirty[next][i]) { i++; continue; }
          u32 a = i;
-         while (i < V1SNAP_PAGES && v1_snap_dirty[i]) { v1_snap_dirty[i] = 0; i++; }
-         memcpy(Vdp1RamSnap + (a << 12), Vdp1Ram + (a << 12), (size_t)(i - a) << 12);
+         while (i < V1SNAP_PAGES && v1_snap_dirty[next][i]) { v1_snap_dirty[next][i] = 0; i++; }
+         memcpy(Vdp1RamSnap[next] + (a << 12), Vdp1Ram + (a << 12), (size_t)(i - a) << 12);
       }
    }
-/* also take the two geometry-relevant registers */
-   Vdp1RenderTVMR = Vdp1Regs->TVMR;
-   Vdp1RenderFBCR = Vdp1Regs->FBCR;
+/* also take the two geometry-relevant registers, into the same slot */
+   Vdp1RenderTVMR[next] = Vdp1Regs->TVMR;
+   Vdp1RenderFBCR[next] = Vdp1Regs->FBCR;
    Vdp1RenderRegsValid = 1;
-   Vdp1RamRender = Vdp1RamSnap;
+   Vdp1RamRender = Vdp1RamSnap[next];
+   Vdp1RenderCur = next;
 }
 u8 * Vdp1FrameBuffer[2];
 VideoInterface_struct *VIDCore = NULL;
@@ -210,7 +224,7 @@ extern "C" void FASTCALL Vdp1RamWriteByte(u32 addr, u8 val) {
    addr &= 0x7FFFF;
    T1WriteByte(Vdp1Ram, addr, val);
    vdp1_clock = 0;
-   v1_snap_dirty[addr >> 12] = 1;
+   v1_snap_dirty[0][addr >> 12] = 1; v1_snap_dirty[1][addr >> 12] = 1;
    Vdp1MarkVramWrite(addr, 1);
 }
 
@@ -219,7 +233,8 @@ extern "C" void FASTCALL Vdp1RamWriteWord(u32 addr, u16 val) {
    addr &= 0x7FFFF;
    T1WriteWord(Vdp1Ram, addr, val);
    vdp1_clock = 0;
-   v1_snap_dirty[addr >> 12] = 1; v1_snap_dirty[((addr + 1) & 0x7FFFF) >> 12] = 1;
+   v1_snap_dirty[0][addr >> 12] = 1; v1_snap_dirty[0][((addr + 1) & 0x7FFFF) >> 12] = 1;
+   v1_snap_dirty[1][addr >> 12] = 1; v1_snap_dirty[1][((addr + 1) & 0x7FFFF) >> 12] = 1;
    Vdp1MarkVramWrite(addr, 2);
 }
 
@@ -230,7 +245,8 @@ extern "C" void FASTCALL Vdp1RamWriteLong(u32 addr, u32 val) {
    //LOG("Vdp1RamWriteLong @ %08X", CurrentSH2->regs.PC);
    T1WriteLong(Vdp1Ram, addr, val);
    vdp1_clock = 0;
-   v1_snap_dirty[addr >> 12] = 1; v1_snap_dirty[((addr + 3) & 0x7FFFF) >> 12] = 1;
+   v1_snap_dirty[0][addr >> 12] = 1; v1_snap_dirty[0][((addr + 3) & 0x7FFFF) >> 12] = 1;
+   v1_snap_dirty[1][addr >> 12] = 1; v1_snap_dirty[1][((addr + 3) & 0x7FFFF) >> 12] = 1;
    Vdp1MarkVramWrite(addr, 4);
 }
 
@@ -345,9 +361,10 @@ extern "C" int Vdp1Init(void) {
    if ((Vdp1Ram = T1MemoryInit(0x80000)) == NULL)
       return -1;
 
-   /* The render pointer initially points at the real RAM; a snapshot buffer is allocated too. */
+   /* The render pointer initially points at the real RAM; two snapshot buffers are allocated too. */
    Vdp1RamRender = Vdp1Ram;
-   if (Vdp1RamSnap == NULL) Vdp1RamSnap = T1MemoryInit(0x80000);
+   if (Vdp1RamSnap[0] == NULL) Vdp1RamSnap[0] = T1MemoryInit(0x80000);
+   if (Vdp1RamSnap[1] == NULL) Vdp1RamSnap[1] = T1MemoryInit(0x80000);
 
    // Allocate enough memory for two frames
    if ((Vdp1FrameBuffer[0] = T1MemoryInit(0x40000)) == NULL)
@@ -376,9 +393,12 @@ extern "C" void Vdp1DeInit(void) {
    if (Vdp1Ram)
       T1MemoryDeInit(Vdp1Ram);
    Vdp1Ram = NULL;
-   if (Vdp1RamSnap)
-      T1MemoryDeInit(Vdp1RamSnap);
-   Vdp1RamSnap = NULL;
+   if (Vdp1RamSnap[0])
+      T1MemoryDeInit(Vdp1RamSnap[0]);
+   Vdp1RamSnap[0] = NULL;
+   if (Vdp1RamSnap[1])
+      T1MemoryDeInit(Vdp1RamSnap[1]);
+   Vdp1RamSnap[1] = NULL;
    Vdp1RamRender = NULL;
 
    if (Vdp1FrameBuffer[0])

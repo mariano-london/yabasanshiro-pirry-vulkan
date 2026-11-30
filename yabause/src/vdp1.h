@@ -127,10 +127,13 @@ extern u8 * Vdp1Ram;
 /* Pointer from which the render thread reads the command list (snapshot of Vdp1Ram). */
 extern u8 * Vdp1RamRender;
 /* Geometry-relevant registers taken from the snapshot. If snapshotting is off,
-   Vdp1RenderRegsValid stays 0 and the render path reads the live registers. */
+   Vdp1RenderRegsValid stays 0 and the render path reads the live registers.
+   Two slots (bounded-depth-1 double buffering, see Vdp1RamSnapshot in vdp1.cpp) --
+   index with Vdp1RenderCur, which Vdp1RamRender was just set from. */
 extern int Vdp1RenderRegsValid;
-extern u16 Vdp1RenderTVMR;
-extern u16 Vdp1RenderFBCR;
+extern int Vdp1RenderCur;
+extern u16 Vdp1RenderTVMR[2];
+extern u16 Vdp1RenderFBCR[2];
 void Vdp1RamSnapAllNew(void);
 
 // Texture cache persistence: write stamps for VDP1 VRAM. v1_page_seq holds one

@@ -267,7 +267,7 @@ void FramebufferRenderer::updateVdp2Reg(Vdp2 * fixVdp2Regs) {
   }
   ubo.cctl = ((float)((fixVdp2Regs->SPCTL >> 8) & 0x07) / 10.0f) + 0.05f;
 
-  if (*Vdp2External.perline_alpha_draw & 0x40) {
+  if (Vdp2PerlineAlphaLoad(&Vdp2External.perline_alpha_draw) & 0x40) {
     u32 * linebuf;
     int line_shift = 0;
     if (vulkan->vdp2height > 256) {

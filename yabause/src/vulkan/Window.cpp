@@ -116,6 +116,11 @@ bool Window::Update()
 
 int Window::BeginRender()
 {
+	/* yabasanshiro-pirry-vulkan: slack counter (VERSION-1.1-GOALS.txt candidate 2, "ride along with item 1"/the RBG VRAM copy fix).
+	   vk_qidle_us (slot 4, below) only covers YabaQueueWaitIdle; this covers the acquire + fence wait before it, i.e. how long the
+	   render thread sits here with nothing to do because the display has not yet freed the next swapchain image. Both together are the
+	   real headroom behind the 60 Hz pacing that a heavier frame (or future optimisation) can spend before missing it. */
+	{ const long long _aq0 = PerfNowNs();
 	ErrorCheck( vkAcquireNextImageKHR(
 		_renderer->GetVulkanDevice(),
 		_swapchain,
@@ -125,6 +130,7 @@ int Window::BeginRender()
 		&_active_swapchain_image_id ) );
 	ErrorCheck( vkWaitForFences( _renderer->GetVulkanDevice(), 1, &_swapchain_image_available, VK_TRUE, UINT64_MAX ) );
 	ErrorCheck( vkResetFences( _renderer->GetVulkanDevice(), 1, &_swapchain_image_available ) );
+	PerfAddVk(18, PerfNowNs() - _aq0); }
 	{ const long long _qi0 = PerfNowNs(); ErrorCheck( YabaQueueWaitIdle( _renderer->GetVulkanQueue() ) ); PerfAddVk(4, PerfNowNs() - _qi0); }
 
   return _active_swapchain_image_id;
@@ -290,7 +296,9 @@ void Window::EndRender( std::vector<VkSemaphore> wait_semaphores )
 void Window::RecordPresentTransition( VkCommandBuffer cmd )
 {
 	/* Single place where the swapchain image goes to PRESENT_SRC_KHR (the render passes leave it in
-	   COLOR_ATTACHMENT_OPTIMAL). Must be recorded after the last pass and before vkEndCommandBuffer. */
+	   COLOR_ATTACHMENT_OPTIMAL). Must be recorded after the last pass and before vkEndCommandBuffer.
+	   oldLayout reads the tracked state rather than assuming COLOR_ATTACHMENT_OPTIMAL: that assumption is exactly
+	   what item 16's bug violated (see EnsureSwapchainColorAttachment). */
 	VkImageMemoryBarrier b {};
 	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 	b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -298,10 +306,37 @@ void Window::RecordPresentTransition( VkCommandBuffer cmd )
 	b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 	b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 	b.dstAccessMask = 0;
-	b.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	b.oldLayout = _swapchain_image_layout.empty() ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+	                                               : _swapchain_image_layout[ _active_swapchain_image_id ];
 	b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 	vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
 		0, 0, nullptr, 0, nullptr, 1, &b );
+	if ( !_swapchain_image_layout.empty() ) _swapchain_image_layout[ _active_swapchain_image_id ] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+}
+
+void Window::EnsureSwapchainColorAttachment( VkCommandBuffer cmd )
+{
+	if ( _swapchain_image_layout.empty() ) return;   /* not initialised yet (shouldn't happen past startup) */
+	VkImageLayout & cur = _swapchain_image_layout[ _active_swapchain_image_id ];
+	if ( cur == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ) return;
+	VkImageMemoryBarrier b {};
+	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = _swapchain_images[ _active_swapchain_image_id ];
+	b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+	b.srcAccessMask = 0;
+	b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	b.oldLayout = cur;
+	b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+		0, 0, nullptr, 0, nullptr, 1, &b );
+	cur = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+}
+
+void Window::MarkSwapchainColorAttachment()
+{
+	if ( _swapchain_image_layout.empty() ) return;
+	_swapchain_image_layout[ _active_swapchain_image_id ] = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 }
 
 VkRenderPass Window::GetVulkanRenderPass()
@@ -481,6 +516,53 @@ void Window::_InitSwapchainImages()
 
 	ErrorCheck( vkGetSwapchainImagesKHR( _renderer->GetVulkanDevice(), _swapchain, &_swapchain_image_count, _swapchain_images.data() ) );
 	for( uint32_t i=0; i < _swapchain_image_count; ++i ) YABA_VK_NAME(_renderer->GetVulkanDevice(), VK_OBJECT_TYPE_IMAGE, _swapchain_images[ i ], "swapchain_image");
+
+	/* VUID-vkCmdDraw-None-09600 (PLAN-NEXT-BUILD.txt class R1): a freshly acquired swapchain image is UNDEFINED.
+	   Most render passes LOAD_OP_CLEAR it, which tolerates that, but the "keep" pass (line ~677, initialLayout =
+	   COLOR_ATTACHMENT_OPTIMAL, LOAD not CLEAR) does not -- on the very first frame nothing has transitioned the
+	   image there yet. Same pattern as Vdp1Renderer::initVdp1Layouts(): warm every swapchain image to
+	   COLOR_ATTACHMENT_OPTIMAL once, right here, so no render pass is ever the first thing to touch it. */
+	{
+		VkDevice dev = _renderer->GetVulkanDevice();
+		VkCommandPoolCreateInfo pool_ci {};
+		pool_ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+		pool_ci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+		pool_ci.queueFamilyIndex = _renderer->GetVulkanGraphicsQueueFamilyIndex();
+		VkCommandPool pool = VK_NULL_HANDLE;
+		ErrorCheck( vkCreateCommandPool( dev, &pool_ci, nullptr, &pool ) );
+
+		VkCommandBufferAllocateInfo cb_ai {};
+		cb_ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+		cb_ai.commandPool = pool;
+		cb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		cb_ai.commandBufferCount = 1;
+		VkCommandBuffer cb = VK_NULL_HANDLE;
+		ErrorCheck( vkAllocateCommandBuffers( dev, &cb_ai, &cb ) );
+
+		VkCommandBufferBeginInfo cb_bi {};
+		cb_bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+		cb_bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		ErrorCheck( vkBeginCommandBuffer( cb, &cb_bi ) );
+
+		const VkImageSubresourceRange colorRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		for( uint32_t i=0; i < _swapchain_image_count; ++i ) {
+			vks::tools::insertImageMemoryBarrier( cb, _swapchain_images[ i ], 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+				VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+				VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, colorRange );
+		}
+
+		ErrorCheck( vkEndCommandBuffer( cb ) );
+		VkSubmitInfo si {};
+		si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		si.commandBufferCount = 1;
+		si.pCommandBuffers = &cb;
+		YabaVkSubmit( dev, _renderer->GetVulkanQueue(), &si, "Window::_InitSwapchainImages warm-up" );
+		ErrorCheck( vkQueueWaitIdle( _renderer->GetVulkanQueue() ) );
+		vkFreeCommandBuffers( dev, pool, 1, &cb );
+		vkDestroyCommandPool( dev, pool, nullptr );
+	}
+	/* Matches the warm-up above: every swapchain image is now COLOR_ATTACHMENT_OPTIMAL for real. */
+	_swapchain_image_layout.assign( _swapchain_image_count, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL );
 
 	for( uint32_t i=0; i < _swapchain_image_count; ++i ) {
 		VkImageViewCreateInfo image_view_create_info {};

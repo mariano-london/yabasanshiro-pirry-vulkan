@@ -428,6 +428,15 @@ typedef struct {
    int frame_render_flg;
 } Vdp2External_struct;
 
+/* Read perline_alpha or perline_alpha_draw from the render thread (VIDVulkan.cpp, FramebufferRenderer.cpp): the
+   emulation thread swaps these pointers every VBlank-OUT (vdp2.cpp, TSAN-confirmed race, NiGHTS crash investigation
+   pre-launch item 7 lead (d)). Acquire-pairs with the release store on the swap, so a frame's worth of relaxed
+   accumulation writes (Vdp2HBlankOUT) are guaranteed visible once the pointer read here observes the new value. */
+static inline int Vdp2PerlineAlphaLoad(int * const * pptr) {
+  int * p = __atomic_load_n(pptr, __ATOMIC_ACQUIRE);
+  return __atomic_load_n(p, __ATOMIC_RELAXED);
+}
+
 extern Vdp2External_struct Vdp2External;
 
 int Vdp2Init(void);

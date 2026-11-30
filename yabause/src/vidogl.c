@@ -1246,8 +1246,8 @@ static void Vdp1SetTextureRatio(int vdp2widthratio, int vdp2heightratio)
   // may need some tweaking
 
   /* Read from the snapshot, otherwise the geometry jumps mid-frame when the SH2 changes TVMR/FBCR while drawing. */
-  const u16 v1r_tvmr = Vdp1RenderRegsValid ? Vdp1RenderTVMR : Vdp1Regs->TVMR;
-  const u16 v1r_fbcr = Vdp1RenderRegsValid ? Vdp1RenderFBCR : Vdp1Regs->FBCR;
+  const u16 v1r_tvmr = Vdp1RenderRegsValid ? Vdp1RenderTVMR[Vdp1RenderCur] : Vdp1Regs->TVMR;
+  const u16 v1r_fbcr = Vdp1RenderRegsValid ? Vdp1RenderFBCR[Vdp1RenderCur] : Vdp1Regs->FBCR;
   // Figure out which vdp1 screen mode to use
   switch (v1r_tvmr & 7)
   {
@@ -8635,7 +8635,7 @@ static void Vdp2DrawRBG0(void)
   info->priority = fixVdp2Regs->PRIR & 0x7;
   if (!(info->enable & Vdp2External.disptoggle) || (info->priority == 0)) {
 
-    if ((Vdp1RenderRegsValid ? Vdp1RenderTVMR : Vdp1Regs->TVMR) & 0x02) {
+    if ((Vdp1RenderRegsValid ? Vdp1RenderTVMR[Vdp1RenderCur] : Vdp1Regs->TVMR) & 0x02) {
       Vdp2ReadRotationTable(0, &paraA, fixVdp2Regs, Vdp2RamRender);
     }
     return;

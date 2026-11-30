@@ -78,6 +78,17 @@ void YabaVkInitColorImage(VkDevice device, VkQueue queue, uint32_t queueFamily, 
 #define YABA_VK_STR2(x) #x
 #define YABA_VK_STR(x) YABA_VK_STR2(x)
 
+/* Command-buffer region labels (same VK_EXT_debug_utils extension, same YABA_VK_NAMES gate as YABA_VK_NAME).
+   Unlike object names, these show up IN a validation error's own message as "nearest label" -- added to localise
+   VUID-vkCmdDraw-None-09600's recurring swapchain-image case (PLAN-NEXT-BUILD.txt / VERSION-1.1-GOALS.txt item 16):
+   three guesses at which render pass begins a "keep" pass on a post-present image were each disproved by call
+   counters, so instead of guessing a fourth time, every render-pass begin/end in the per-frame path is labelled and
+   the validator is left to name the real one directly. */
+void YabaVkBeginLabel(VkCommandBuffer cmd, const char * name);
+void YabaVkEndLabel(VkCommandBuffer cmd);
+#define YABA_VK_LABEL(cmd, label) YabaVkBeginLabel((cmd), label " @ " __FILE__ ":" YABA_VK_STR(__LINE__))
+#define YABA_VK_LABEL_END(cmd) YabaVkEndLabel(cmd)
+
 /* ---------------------------------------------------------------------------
    Submit tracing, for finding a job that the GPU kills.
 

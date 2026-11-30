@@ -54,6 +54,13 @@ public:
   int								BeginRender();
   void								EndRender(std::vector<VkSemaphore> wait_semaphores);
   void								RecordPresentTransition(VkCommandBuffer cmd);
+  /* Call before vkCmdBeginRenderPass with GetVulkanKeepRenderPass(): fixes up the active swapchain image's real
+     layout if a present left it at PRESENT_SRC_KHR and no main pass has run yet this frame (see
+     _swapchain_image_layout). No-op (no barrier) when the tracked layout is already COLOR_ATTACHMENT_OPTIMAL. */
+  void								EnsureSwapchainColorAttachment(VkCommandBuffer cmd);
+  /* Call right after vkCmdEndRenderPass for the MAIN (non-keep) pass: its finalLayout guarantees
+     COLOR_ATTACHMENT_OPTIMAL regardless of what the image held before, so the tracked state must follow. */
+  void								MarkSwapchainColorAttachment();
 
   VkRenderPass	 GetVulkanRenderPass();
   VkRenderPass   GetVulkanKeepRenderPass();
@@ -131,6 +138,15 @@ private:
   std::vector<VkImage>				_swapchain_images;
   std::vector<VkImageView>			_swapchain_image_views;
   std::vector<VkFramebuffer>			_framebuffers;
+
+  /* Real, tracked layout of each swapchain image (VERSION-1.1-GOALS.txt item 16): the "keep" render pass
+     (initialLayout = COLOR_ATTACHMENT_OPTIMAL, LOAD) assumes the image is already in that layout, which is only
+     true if the main (CLEAR) pass ran earlier THIS frame. A "keep"-only pass -- e.g. renderWithLineEffectToMainTarget
+     during a scene-transition effect, confirmed by GPUAV correlating VUID-vkCmdDraw-None-09600 with VdpPipelinePerLine
+     -- can be the first thing to touch the image after a present, when it is still PRESENT_SRC_KHR. Initialised to
+     COLOR_ATTACHMENT_OPTIMAL in _InitSwapchainImages() (matches the warm-up barrier there); kept current by
+     EnsureSwapchainColorAttachment() (called before any "keep" pass begin) and by RecordPresentTransition(). */
+  std::vector<VkImageLayout>			_swapchain_image_layout;
 
   VkImage								_depth_stencil_image = VK_NULL_HANDLE;
   VkDeviceMemory						_depth_stencil_image_memory = VK_NULL_HANDLE;

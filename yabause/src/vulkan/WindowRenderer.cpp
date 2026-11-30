@@ -310,6 +310,22 @@ void WindowRenderer::createCommandPool() {
 }
 
 
+/* Vdp2Window::init() (this file) allocates exactly 512 Vertex entries for the mapped staging buffer that
+   generateWindowInfo() below fills in. The per-line window-table path can legitimately need more than that for
+   a tall, heavily-transitioning frame (up to 3 vertices per visibility change, up to vdp2height changes) --
+   a real, pre-existing buffer overflow (not bounds-checked before today, see VERSION-1.1-GOALS.txt item 37),
+   writing past a Vulkan host-visible mapped buffer into whatever memory follows it. Every vertex write in
+   generateWindowInfo() goes through this helper now, which simply stops adding vertices once the buffer is
+   full -- the window mask for that frame is incomplete past that point rather than corrupting memory, the same
+   trade-off flush()'s own vertexcnt<=0 check already makes for "nothing to draw". */
+static const int kMaxWinVertices = 512;
+static inline void WinPushVertex(Vdp2Window * w, int x, int y) {
+  if (w->vertexcnt >= kMaxWinVertices) return;
+  w->vertex[w->vertexcnt].pos.x = x;
+  w->vertex[w->vertexcnt].pos.y = y;
+  w->vertexcnt++;
+}
+
 void WindowRenderer::generateWindowInfo(Vdp2 * fixVdp2Regs, int which) {
   bool isWindowUsed = false;
   int i;
@@ -390,14 +406,9 @@ void WindowRenderer::generateWindowInfo(Vdp2 * fixVdp2Regs, int which) {
           w->info[v].WinShowLine = 0;
           // finish vertex
           if (w->info[v].WinShowLine != preshowline) {
-            w->vertex[w->vertexcnt].pos.y = v;
-            w->vertexcnt++;
-            w->vertex[w->vertexcnt].pos.x = preHEnd + 1;
-            w->vertex[w->vertexcnt].pos.y = v;
-            w->vertexcnt++;
-            w->vertex[w->vertexcnt].pos.x = preHEnd + 1; // add terminator
-            w->vertex[w->vertexcnt].pos.y = v;
-            w->vertexcnt++;
+            if (w->vertexcnt < kMaxWinVertices) { w->vertex[w->vertexcnt].pos.y = v; w->vertexcnt++; }
+            WinPushVertex(w, preHEnd + 1, v);
+            WinPushVertex(w, preHEnd + 1, v);
           }
         }
         else {
@@ -430,69 +441,44 @@ void WindowRenderer::generateWindowInfo(Vdp2 * fixVdp2Regs, int which) {
           if (w->info[v].WinShowLine != preshowline) {
             // start vertex
             if (w->info[v].WinShowLine) {
-              w->vertex[w->vertexcnt].pos.x = HStart; // add terminator
-              w->vertex[w->vertexcnt].pos.y = v;
-              w->vertexcnt++;
-              w->vertex[w->vertexcnt].pos.x = HStart;
-              w->vertex[w->vertexcnt].pos.y = v;
-              w->vertexcnt++;
-              w->vertex[w->vertexcnt].pos.x = HEnd + 1;
-              w->vertex[w->vertexcnt].pos.y = v;
-              w->vertexcnt++;
+              WinPushVertex(w, HStart, v);
+              WinPushVertex(w, HStart, v);
+              WinPushVertex(w, HEnd + 1, v);
             }
             // finish vertex
             else {
-              w->vertex[w->vertexcnt].pos.x = preHStart;
-              w->vertex[w->vertexcnt].pos.y = v;
-              w->vertexcnt++;
-              w->vertex[w->vertexcnt].pos.x = preHEnd + 1;
-              w->vertex[w->vertexcnt].pos.y = v;
-              w->vertexcnt++;
-              w->vertex[w->vertexcnt].pos.x = preHEnd + 1; // add terminator
-              w->vertex[w->vertexcnt].pos.y = v;
-              w->vertexcnt++;
+              WinPushVertex(w, preHStart, v);
+              WinPushVertex(w, preHEnd + 1, v);
+              WinPushVertex(w, preHEnd + 1, v);
             }
           }
           else {
             if (w->info[v].WinShowLine) {
               if (HStart != preHStart || HEnd != preHEnd) {
                 // close line 
-                w->vertex[w->vertexcnt].pos.x = preHStart;
-                w->vertex[w->vertexcnt].pos.y = v;
-                w->vertexcnt++;
-                w->vertex[w->vertexcnt].pos.x = preHEnd + 1;
-                w->vertex[w->vertexcnt].pos.y = v;
-                w->vertexcnt++;
-                w->vertex[w->vertexcnt].pos.x = preHEnd + 1; // add terminator
-                w->vertex[w->vertexcnt].pos.y = v;
-                w->vertexcnt++;
+                WinPushVertex(w, preHStart, v);
+                WinPushVertex(w, preHEnd + 1, v);
+                WinPushVertex(w, preHEnd + 1, v);
 
                 // start new line
-                w->vertex[w->vertexcnt].pos.x = HStart; // add terminator
-                w->vertex[w->vertexcnt].pos.y = v;
-                w->vertexcnt++;
-                w->vertex[w->vertexcnt].pos.x = HStart;
-                w->vertex[w->vertexcnt].pos.y = v;
-                w->vertexcnt++;
-                w->vertex[w->vertexcnt].pos.x = HEnd + 1;
-                w->vertex[w->vertexcnt].pos.y = v;
-                w->vertexcnt++;
+                WinPushVertex(w, HStart, v);
+                WinPushVertex(w, HStart, v);
+                WinPushVertex(w, HEnd + 1, v);
               }
               // Close polygon, since reach the final line while WinShowLine is true
               else if (v == WPEY - 1) {
-                w->vertex[w->vertexcnt].pos.x = HStart;
-                w->vertex[w->vertexcnt].pos.y = v;
-                w->vertexcnt++;
-                w->vertex[w->vertexcnt].pos.x = HEnd + 1;
-                w->vertex[w->vertexcnt].pos.y = v;
-                w->vertexcnt++;
+                WinPushVertex(w, HStart, v);
+                WinPushVertex(w, HEnd + 1, v);
               }
             }
           }
 
-          if (w->vertexcnt >= 1024) {
-            w->vertexcnt = 1023;
-          }
+          /* The old clamp here checked >= 1024 and reset to 1023 -- but the vertex buffer (Vdp2Window::init(),
+             this file) is allocated for exactly 512 Vertex entries, and this clamp ran AFTER up to 6 unguarded
+             writes per iteration had already landed, so it neither matched the real buffer size nor arrived in
+             time to prevent the overflow. Every w->vertex[w->vertexcnt] write above now goes through
+             WinPushVertex(), which bounds-checks before writing, so this post-hoc clamp is redundant; removed
+             rather than left as a second, still-wrong safety net. See VERSION-1.1-GOALS.txt item 37. */
 
           preHStart = HStart;
           preHEnd = HEnd;

@@ -457,6 +457,9 @@ uint32_t FindMemoryTypeIndex(const VkPhysicalDeviceMemoryProperties * gpu_memory
 /* ---- object naming (see Shared.h) ---- */
 static PFN_vkSetDebugUtilsObjectNameEXT s_setName = nullptr;
 static bool s_namesResolved = false;
+static VkDevice s_labelDevice = VK_NULL_HANDLE;   /* set by the first YabaVkName() call; vkCmdBeginDebugUtilsLabelEXT
+                                                      is a command-buffer-level call but its pointer is still
+                                                      resolved via vkGetDeviceProcAddr like the rest of this file. */
 
 bool YabaVkNamesWanted()
 {
@@ -467,6 +470,7 @@ bool YabaVkNamesWanted()
 void YabaVkName(VkDevice device, VkObjectType type, uint64_t handle, const char * name)
 {
   if (!YabaVkNamesWanted() || device == VK_NULL_HANDLE || handle == 0) return;
+  if (s_labelDevice == VK_NULL_HANDLE) s_labelDevice = device;
   if (!s_namesResolved) {
     s_namesResolved = true;
     s_setName = (PFN_vkSetDebugUtilsObjectNameEXT)vkGetDeviceProcAddr(device, "vkSetDebugUtilsObjectNameEXT");
@@ -479,6 +483,30 @@ void YabaVkName(VkDevice device, VkObjectType type, uint64_t handle, const char 
   info.objectHandle = handle;
   info.pObjectName = name;
   s_setName(device, &info);
+}
+
+/* ---- command-buffer region labels (see Shared.h) ---- */
+static PFN_vkCmdBeginDebugUtilsLabelEXT s_beginLabel = nullptr;
+static PFN_vkCmdEndDebugUtilsLabelEXT s_endLabel = nullptr;
+
+void YabaVkBeginLabel(VkCommandBuffer cmd, const char * name)
+{
+  if (!YabaVkNamesWanted() || cmd == VK_NULL_HANDLE) return;
+  if (!s_beginLabel && s_labelDevice != VK_NULL_HANDLE) {
+    s_beginLabel = (PFN_vkCmdBeginDebugUtilsLabelEXT)vkGetDeviceProcAddr(s_labelDevice, "vkCmdBeginDebugUtilsLabelEXT");
+    s_endLabel = (PFN_vkCmdEndDebugUtilsLabelEXT)vkGetDeviceProcAddr(s_labelDevice, "vkCmdEndDebugUtilsLabelEXT");
+  }
+  if (!s_beginLabel) return;
+  VkDebugUtilsLabelEXT info = {};
+  info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
+  info.pLabelName = name;
+  s_beginLabel(cmd, &info);
+}
+
+void YabaVkEndLabel(VkCommandBuffer cmd)
+{
+  if (!YabaVkNamesWanted() || cmd == VK_NULL_HANDLE || !s_endLabel) return;
+  s_endLabel(cmd);
 }
 
 

@@ -666,8 +666,59 @@ static void InputScriptStep(void) {
   }
 }
 
+/* Native-crash backtrace (SIGSEGV/SIGBUS/SIGILL/SIGABRT): prints a symbol-address backtrace to stderr before
+   the process dies, so a crash caught by the rig's timeout/exit path (not a C++ exception, not a Vulkan
+   DeviceLost -- a plain segfault) still leaves something to debug with, without needing a core dump or gdb
+   attached from the start (gdb's own overhead has been observed to shift this emulator's deterministic timing
+   enough to avoid reproducing a timing-sensitive crash at all). addr2line/nm against the binary resolves the
+   printed addresses afterward. */
+#include <execinfo.h>
+#include <signal.h>
+#include <unistd.h>
+#include <ucontext.h>
+#include <stdio.h>
+/* A first pass of this handler (plain signal(), no siginfo) resolved only the handler's own frame before
+   hitting an address with no matching module at all and stopping -- the unwinder couldn't identify any
+   shared object for the actual fault PC. That could mean the fault truly jumped somewhere invalid (a stale
+   function pointer, a corrupted vtable/return address), or it could just be backtrace()'s best-effort
+   unwinding failing to get past the sigaction trampoline, which it isn't guaranteed to do. SA_SIGINFO gives
+   the exact faulting address (si_addr, what memory access failed) and RIP (what instruction was running) directly
+   from the kernel, which doesn't depend on the unwinder working at all -- a harder data point either way. */
+static void CrashBacktraceHandler(int sig, siginfo_t * info, void * ucontext_v) {
+  ucontext_t * uc = (ucontext_t *)ucontext_v;
+  char buf[256];
+#if defined(__aarch64__)
+  void * pc = (void*)(uc ? uc->uc_mcontext.pc : 0);
+#elif defined(__x86_64__)
+  void * pc = (void*)(uc ? uc->uc_mcontext.gregs[REG_RIP] : 0);
+#else
+  void * pc = NULL;
+#endif
+  int len = snprintf(buf, sizeof(buf), "\nCRASHBT: signal %d, fault addr (si_addr) %p, PC %p\n",
+                      sig, info ? info->si_addr : (void*)0, pc);
+  write(STDERR_FILENO, buf, len > 0 ? len : 0);
+  const char * msg = "CRASHBT: backtrace follows:\n";
+  write(STDERR_FILENO, msg, strlen(msg));
+  void * frames[64];
+  int n = backtrace(frames, 64);
+  backtrace_symbols_fd(frames, n, STDERR_FILENO);
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+static void InstallCrashBacktraceHandler(void) {
+  struct sigaction sa; memset(&sa, 0, sizeof(sa));
+  sa.sa_sigaction = CrashBacktraceHandler;
+  sa.sa_flags = SA_SIGINFO | SA_RESTART;
+  sigaction(SIGSEGV, &sa, NULL);
+  sigaction(SIGBUS, &sa, NULL);
+  sigaction(SIGILL, &sa, NULL);
+  sigaction(SIGABRT, &sa, NULL);
+}
+
 int main(int argc, char** argv)
 {
+  InstallCrashBacktraceHandler();
+
   /* Let SDL load the Mali EGL/GLES libraries. libEGL.so.1 is the Mesa build on
      this platform; mixing it with Mali GLES makes the graphics init fail
      without an error message. overwrite=0 keeps an externally set value.
