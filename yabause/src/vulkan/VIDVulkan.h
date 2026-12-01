@@ -102,6 +102,18 @@ protected:
   VIDVulkan();
 
 public:
+  /* Vdp1Renderer's own two-set round robin (vsets[]/vcur, Vdp1Renderer.h) used to advance independently,
+     once per VDP1 draw dispatch, while this frame-set index advances once per VDP2 video frame. The two
+     only stay in lockstep while VDP1 dispatches exactly once per video frame; any frame where the game
+     writes no new VDP1 command list (common -- Vdp2HBlankOUT's dispatch is gated on vdp1_clock>0) lets
+     vcur fall a step behind frameSetCur, and once desynced they stay that way, mismatching VDP1's offscreen
+     render target against VDP2/compositing's frame set for every subsequent frame until another skip
+     happens to restore alignment by coincidence. That produced a long, content-dependent run of frames on
+     Sega Rally where VDP1's sprites/HUD were missing (showing the VDP2 background with no overlay) on every
+     OTHER frame -- found 2026-12-01 chasing a flash-and-revert artifact report. Vdp1Renderer::selectNextSet()
+     now reads this instead of toggling its own counter, so the two can never drift apart. */
+  int GetFrameSetCur() const { return frameSetCur; }
+  uint64_t GetFrameCount() const { return frameCount; }
   // Interface for yabause
   int init(void);
   void deInit(void);

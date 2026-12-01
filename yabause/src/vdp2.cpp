@@ -83,17 +83,18 @@ u8 * Vdp2RamRender = NULL;        /* VDP2 RAM as read by the render thread (snap
    buffer and the render thread reads that copy. Without it the emulation thread could rewrite line scroll tables and
    tile maps while the previous frame is still being drawn, so the drawn frame mixed old and new data (Earthworm Jim 2:
    background judder). Only a few pages change per frame (about 4-5 of 128), the copy is cheap. */
-/* Two buffers, alternating: Vdp1JoinPendingRenders() (below) only guarantees the render thread is at
-   most one dispatch behind (bounded depth 1), not fully drained, so a single buffer is no longer safe.
-   Writing into the slot NOT currently exposed as Vdp2RamRender is safe because that slot is two
-   dispatches old, which the join's bounded wait guarantees has already retired. Two independent
-   dirty-bitmaps, one per slot, for the same reason as vdp1.cpp's v1_snap_dirty[2][] -- a write marks
-   BOTH, since each slot tracks its own backlog since IT was last refreshed. */
+/* V2SNAP_SLOTS buffers, round-robin: Vdp1JoinPendingRenders() (below) only guarantees the render thread
+   is at most one dispatch behind (bounded depth 1), not fully drained, so a single buffer is not safe.
+   The join's bound only requires 2 slots; the 3rd is deliberate extra margin -- see the long comment on
+   Vdp1RamSnap[] in vdp1.cpp for why (pirry 1.6.4's new VDP1 list-timing special cases). One independent
+   dirty-bitmap per slot: a write marks ALL of them, since each slot tracks its own backlog since IT was
+   last refreshed. */
 #define V2SNAP_PAGES 128
-static u8 *Vdp2RamSnap[2] = { NULL, NULL };
+#define V2SNAP_SLOTS 3
+static u8 *Vdp2RamSnap[V2SNAP_SLOTS] = { NULL, NULL, NULL };
 static int Vdp2RamSnapCur = 0;   /* which slot Vdp2RamRender currently exposes */
-static u8 v2snap_dirty[2][V2SNAP_PAGES];
-static int v2snap_all[2] = { 1, 1 };
+static u8 v2snap_dirty[V2SNAP_SLOTS][V2SNAP_PAGES];
+static int v2snap_all[V2SNAP_SLOTS] = { 1, 1, 1 };
 /* Set by the VDP1 PTMR=1 write (vdp1.cpp); see the VOUT dispatch in Vdp2HBlankOUT. */
 extern "C" { volatile int g_ptmr_this_frame = 0; }
 
@@ -104,9 +105,9 @@ Vdp2 Vdp2Lines[270];
    (depth effects). With the VBlank-IN decoupling the render thread would read lines that the
    emulation thread is already overwriting for the next frame, showing up as a black seam
    between two layers. */
-/* Two buffers, alternating -- same bounded-depth-1 reasoning as Vdp2RamSnap[]/Vdp1RamSnap[] above:
-   a single buffer is only safe when the join fully drains, which it no longer does. */
-static Vdp2 Vdp2LinesSnap[2][270];
+/* V2SNAP_SLOTS buffers, same reasoning as Vdp2RamSnap[]/Vdp1RamSnap[] above: a single buffer is only
+   safe when the join fully drains, which it no longer does. */
+static Vdp2 Vdp2LinesSnap[V2SNAP_SLOTS][270];
 Vdp2 * Vdp2LinesRender = Vdp2Lines;   /* points to the live data or the snapshot */
 static int Vdp2LinesSnapCur = 0;   /* which slot Vdp2LinesRender currently exposes (when snapshotting) */
 static int g_v2snap = -1;
@@ -127,7 +128,7 @@ extern "C" void Vdp2LinesSnapshot(void) {
     g_v2snap = 1;   /* fixed on */
   }
   if (!g_v2snap) { Vdp2LinesRender = Vdp2Lines; return; }
-  const int next = Vdp2LinesSnapCur ^ 1;
+  const int next = (Vdp2LinesSnapCur + 1) % V2SNAP_SLOTS;
   memcpy(Vdp2LinesSnap[next], Vdp2Lines, sizeof(Vdp2LinesSnap[next]));
   Vdp2LinesRender = Vdp2LinesSnap[next];
   Vdp2LinesSnapCur = next;
@@ -410,10 +411,22 @@ u32 FASTCALL Vdp2RamReadLong(u32 addr) {
 u32 v2_page_seq[128];
 u32 v2_wseq;
 u32 v2_flush_seq;
+/* Generation the CURRENTLY BOUND Vdp2RamSnap[] slot represents, one entry per slot. isCachedP()
+   (TextureManager.cpp) stamps a freshly decoded entry with this -- the generation of the data it
+   actually just read -- instead of the live v2_wseq at decode time. Those two can diverge under GPU
+   frame-set pipelining (YABA_VK_FRAMESETS=2): the render thread can still be decoding an OLDER
+   snapshot slot while the emulation thread, racing ahead on the next VOUT dispatch, has already bumped
+   v2_wseq/v2_page_seq for a NEWER slot. Stamping with the live (too-new) wseq let a tile decoded from
+   the old slot pass Vdp2RangeClean's later check as "fresh" relative to a generation it was never
+   actually decoded against -- a suspected mechanism behind a rare, content-dependent flash on Sega
+   Rally (sky/grass background intruding on the HUD for one frame during a fade transition) that
+   reproduced with frame-sets and texcache persist both on, and vanished when EITHER was turned off. */
+u32 v2_snap_wseq[V2SNAP_SLOTS];
+extern "C" u32 Vdp2RamSnapGen(void) { return v2_snap_wseq[Vdp2RamSnapCur]; }
 
 void Vdp2TexStampFlush(void) {
   v2_flush_seq = ++v2_wseq;
-  v2snap_all[0] = v2snap_all[1] = 1;   /* VRAM replaced wholesale (reset, state load): copy everything at the next dispatch */
+  for (int s = 0; s < V2SNAP_SLOTS; s++) v2snap_all[s] = 1;   /* VRAM replaced wholesale (reset, state load): copy everything at the next dispatch */
 }
 
 static inline void Vdp2MarkVramWrite(u32 addr, u32 size) {
@@ -442,7 +455,7 @@ extern "C" void Vdp2RamBlockWritten(u32 addr, u32 bytes) {
     u32 n = page_end - a; if (n > rest) n = rest;
     if (a < 0x20000) __atomic_store_n(&A0_Updated, 1, __ATOMIC_RELEASE); else if (a < 0x40000) __atomic_store_n(&A1_Updated, 1, __ATOMIC_RELEASE); else if (a < 0x60000) __atomic_store_n(&B0_Updated, 1, __ATOMIC_RELEASE); else __atomic_store_n(&B1_Updated, 1, __ATOMIC_RELEASE);
     Vdp2MarkVramWrite(a, n);
-    v2snap_dirty[0][a >> 12] = 1; v2snap_dirty[1][a >> 12] = 1;
+    for (int s = 0; s < V2SNAP_SLOTS; s++) v2snap_dirty[s][a >> 12] = 1;
     rest -= n; a = (a + n) & 0x7FFFF;
   }
 }
@@ -451,8 +464,8 @@ extern "C" void Vdp2RamBlockWritten(u32 addr, u32 bytes) {
    so no render reads the snapshot meanwhile. Every copied page gets a new texture cache stamp: otherwise a tile written
    after the previous dispatch would have been decoded from the old copy and kept as fresh. */
 static void Vdp2RamSnapshot(void) {
-  if (Vdp2RamSnap[0] == NULL || Vdp2RamSnap[1] == NULL || Vdp2Ram == NULL) return;
-  const int next = Vdp2RamSnapCur ^ 1;
+  if (Vdp2RamSnap[0] == NULL || Vdp2RamSnap[1] == NULL || Vdp2RamSnap[2] == NULL || Vdp2Ram == NULL) return;
+  const int next = (Vdp2RamSnapCur + 1) % V2SNAP_SLOTS;
   if (v2snap_all[next]) {
     memcpy(Vdp2RamSnap[next], Vdp2Ram, 0x80000);
     memset(v2snap_dirty[next], 0, sizeof(v2snap_dirty[next]));
@@ -474,6 +487,9 @@ static void Vdp2RamSnapshot(void) {
   }
   Vdp2RamRender = Vdp2RamSnap[next];
   Vdp2RamSnapCur = next;
+  /* As of right now, every page this slot holds is stamped with a v2_page_seq <= v2_wseq: record that
+     as this slot's generation for isCachedP() (TextureManager.cpp) to stamp decodes with. */
+  v2_snap_wseq[next] = v2_wseq;
 }
 
 //#define VRAM_WRITE_CHECK 1
@@ -505,7 +521,7 @@ void FASTCALL Vdp2RamWriteByte(u32 addr, u8 val) {
    }
 
    Vdp2MarkVramWrite(addr, 1);
-   v2snap_dirty[0][addr >> 12] = 1; v2snap_dirty[1][addr >> 12] = 1;
+   for (int s = 0; s < V2SNAP_SLOTS; s++) v2snap_dirty[s][addr >> 12] = 1;
    T1WriteByte(Vdp2Ram, addr, val);
 }
 
@@ -536,8 +552,7 @@ void FASTCALL Vdp2RamWriteWord(u32 addr, u16 val) {
    }
 
    Vdp2MarkVramWrite(addr, 2);
-   v2snap_dirty[0][addr >> 12] = 1; v2snap_dirty[0][((addr + 1) & 0x7FFFF) >> 12] = 1;
-   v2snap_dirty[1][addr >> 12] = 1; v2snap_dirty[1][((addr + 1) & 0x7FFFF) >> 12] = 1;
+   for (int s = 0; s < V2SNAP_SLOTS; s++) { v2snap_dirty[s][addr >> 12] = 1; v2snap_dirty[s][((addr + 1) & 0x7FFFF) >> 12] = 1; }
    T1WriteWord(Vdp2Ram, addr, val);
 }
 
@@ -568,8 +583,7 @@ void FASTCALL Vdp2RamWriteLong(u32 addr, u32 val) {
    }
 
    Vdp2MarkVramWrite(addr, 4);
-   v2snap_dirty[0][addr >> 12] = 1; v2snap_dirty[0][((addr + 3) & 0x7FFFF) >> 12] = 1;
-   v2snap_dirty[1][addr >> 12] = 1; v2snap_dirty[1][((addr + 3) & 0x7FFFF) >> 12] = 1;
+   for (int s = 0; s < V2SNAP_SLOTS; s++) { v2snap_dirty[s][addr >> 12] = 1; v2snap_dirty[s][((addr + 3) & 0x7FFFF) >> 12] = 1; }
    T1WriteLong(Vdp2Ram, addr, val);
 }
 
@@ -679,11 +693,10 @@ int Vdp2Init(void) {
       return -1;
 
    Vdp2RamRender = Vdp2Ram;   /* until the first dispatch */
-   if (Vdp2RamSnap[0] == NULL && (Vdp2RamSnap[0] = T1MemoryInit(0x80000)) == NULL)
-      return -1;
-   if (Vdp2RamSnap[1] == NULL && (Vdp2RamSnap[1] = T1MemoryInit(0x80000)) == NULL)
-      return -1;
-   v2snap_all[0] = v2snap_all[1] = 1;
+   for (int s = 0; s < V2SNAP_SLOTS; s++)
+      if (Vdp2RamSnap[s] == NULL && (Vdp2RamSnap[s] = T1MemoryInit(0x80000)) == NULL)
+         return -1;
+   for (int s = 0; s < V2SNAP_SLOTS; s++) v2snap_all[s] = 1;
 
    if ((Vdp2ColorRam = T2MemoryInit(0x1000)) == NULL)
       return -1;
@@ -732,12 +745,10 @@ void Vdp2DeInit(void) {
 
    Vdp2RamRender = NULL;
 
-   if (Vdp2RamSnap[0])
-      T1MemoryDeInit(Vdp2RamSnap[0]);
-   Vdp2RamSnap[0] = NULL;
-   if (Vdp2RamSnap[1])
-      T1MemoryDeInit(Vdp2RamSnap[1]);
-   Vdp2RamSnap[1] = NULL;
+   for (int s = 0; s < V2SNAP_SLOTS; s++) {
+      if (Vdp2RamSnap[s]) T1MemoryDeInit(Vdp2RamSnap[s]);
+      Vdp2RamSnap[s] = NULL;
+   }
 
    if (Vdp2Ram)
       T1MemoryDeInit(Vdp2Ram);

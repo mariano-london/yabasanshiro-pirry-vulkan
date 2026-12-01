@@ -3125,6 +3125,43 @@ void RBGGeneratorVulkan::update(VIDVulkan::RBGDrawInfo * rbg, const vdp2rotation
   VkDevice device = vulkan->getDevice();
   vk::Device d(device);
 
+  /* Diagnostic (2026-12-01, LOGGING ONLY): see the comment on diagLastParaA_/diagLastVramSeq_ in the
+     header. Compares this call's inputs against the previous call's, on THIS instance, before anything
+     else runs -- does not read or write any dispatch/fence/buffer state. */
+  {
+    static long long sumTotal = 0, sumIdentical = 0, sumParamsChanged = 0, sumVramChanged = 0, sumBothChanged = 0, lastPrint = 0;
+    bool paramsChanged = true, vramChanged = true;
+    if (!diagFirstCall_) {
+      paramsChanged = (memcmp(&diagLastParaA_, &paraa, sizeof(vdp2rotationparameter_struct)) != 0) ||
+                      (memcmp(&diagLastParaB_, &parab, sizeof(vdp2rotationparameter_struct)) != 0);
+      vramChanged = false;
+      for (int i = 0; i < 128; i++) {
+        if (__atomic_load_n(&v2_page_seq[i], __ATOMIC_ACQUIRE) != diagLastVramSeq_[i]) { vramChanged = true; break; }
+      }
+    }
+    sumTotal++;
+    if (!paramsChanged && !vramChanged) sumIdentical++;
+    else if (paramsChanged && vramChanged) sumBothChanged++;
+    else if (paramsChanged) sumParamsChanged++;
+    else sumVramChanged++;
+
+    diagLastParaA_ = paraa;
+    diagLastParaB_ = parab;
+    for (int i = 0; i < 128; i++) diagLastVramSeq_[i] = __atomic_load_n(&v2_page_seq[i], __ATOMIC_ACQUIRE);
+    diagFirstCall_ = false;
+
+    const long long now = PerfNowNs();
+    if (lastPrint == 0) lastPrint = now;
+    if (now - lastPrint >= 10000000000LL) {
+      fprintf(stderr, "RBGSKIPDIAG: calls/10s %lld | identical %lld (%.1f%%) | params-only %lld | vram-only %lld | both %lld\n",
+              sumTotal, sumIdentical, sumTotal ? 100.0 * sumIdentical / sumTotal : 0.0,
+              sumParamsChanged, sumVramChanged, sumBothChanged);
+      fflush(stderr);
+      sumTotal = sumIdentical = sumParamsChanged = sumVramChanged = sumBothChanged = 0;
+      lastPrint = now;
+    }
+  }
+
   vk::Pipeline CurrentPipeline = nullptr;
 
   int texindex = 0;

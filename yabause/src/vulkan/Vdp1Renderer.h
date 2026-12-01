@@ -80,6 +80,8 @@ private:
 public:
   void flushPending() { completePending(); }   /* both sets: nothing of this renderer is in flight afterwards */
   void setDeferred(bool d) { deferVdp1 = d; if (d && !vdual) createAltSet(); }   /* two frames in flight: see completePending() */
+  int GetReadFrame() const { return readframe; }   /* diagnostic (Sega Rally flash hunt) */
+  int GetVcur() const { return vcur; }
 
   Vdp1Renderer(int width, int height, VIDVulkan * vulkan);
   ~Vdp1Renderer();
@@ -110,9 +112,19 @@ public:
   void setTextureRatio(int vdp2widthratio, int vdp2heightratio);
 
   VkImageView getFrameBufferImage() {
+    { static long lo=-2,hi=-2; if(lo==-2){const char*e=getenv("YABA_VK_LAYERDUMP"); if(e&&sscanf(e,"%ld,%ld",&lo,&hi)==2){}else{lo=hi=-1;}}
+      long fc = getFrameBufferImageFrameCount();   /* VIDVulkan is an incomplete type here; the real body is in Vdp1Renderer.cpp */
+      if(lo>=0 && fc>=lo && fc<=hi){
+        fprintf(stderr,"GETFBIMG frame=%ld readframe=%d cpuWriteCount[readframe]=%d image=%p view=%p\n",
+          fc, readframe, cpuFramebufferWriteCount[readframe],
+          (void*)offscreenPass.color[readframe].image, (void*)offscreenPass.color[readframe].view); fflush(stderr);
+      } }
     blitCpuWrittenFramebuffer(readframe);
+    logFrameBufferAlpha();
     return offscreenPass.color[readframe].view;
   }
+  long getFrameBufferImageFrameCount();
+  void logFrameBufferAlpha();
   VkSemaphore getFrameBufferSem() {
     if (offscreenPass.color[readframe].updated) {
       offscreenPass.color[readframe].updated = false;
@@ -187,6 +199,24 @@ protected:
 
   int readframe = 0;
   int drawframe = 1;
+  /* True once drawEnd() has produced real content for this slot during its CURRENT tenure as drawframe;
+     change() resets the newly-promoted slot's flag to false right after the swap, so it demands a fresh
+     draw before that slot can be shown again. Do NOT set this from erase() -- this codebase is single
+     CPU-threaded (confirmed 2026-12-01: no std::thread/pthread_create in vulkan/ or retro_arena/; "deferred"
+     submits are GPU-fence async only, awaited later via completeCurrent()/completePending(), not a second
+     CPU thread), and vdp2.cpp's Vdp2HBlankOUT calls erase() immediately before change() in the SAME
+     VBlank-OUT event, every time both fire -- an erase()-driven flag would always be freshly false right
+     when change() checks it, regardless of whether a draw happened earlier in the frame (an earlier,
+     wrongly-threaded version of this fix was tried and reverted because of exactly that). change() itself
+     is driven by the game's own swap_frame_buffer flag via a FIFO (consumed every VBlank-OUT regardless of
+     whether THIS video frame had a VDP1 draw dispatch -- that side is separately gated on vdp1_clock>0 and
+     can legitimately skip a frame); when the FIFO is empty it falls back to the live swap flag, which can
+     still be set on a frame with no fresh draw. Letting that swap through makes drawframe (erased, never
+     redrawn this cycle) the new readframe -- the repeatable one-frame "sky-only" dropout on Sega Rally
+     found 2026-12-01. hasDrawn[] lets change() refuse a swap that would expose a buffer nothing has drawn
+     into since it became the back buffer; the previous (still valid) readframe just stays on screen one
+     cycle longer instead. */
+  bool hasDrawn[2] = { true, true };
 
   VdpPipeline *currentPipeLine = nullptr;
 

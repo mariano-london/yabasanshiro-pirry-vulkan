@@ -463,6 +463,15 @@ int yabauseinit()
   }
 
   res = YabauseInit(&yinit);
+  /* Diagnostic (rig use): load a savestate right after init, before the first frame, so a device-side
+     state saved at an artifact moment can be replayed deterministically on the rig with FRAMEDUMP,
+     without needing to reproduce the artifact live. Off unless YABA_LOADSTATE names a .yss file. */
+  { const char * ls = getenv("YABA_LOADSTATE");
+    if (ls && *ls) {
+      const int lr = YabLoadState(ls);
+      printf("YABA_LOADSTATE: load %s -> %d\n", ls, lr); fflush(stdout);
+    }
+  }
   { /* Cheats for the game from ~/.yabasanshiro/cheats/*.cht (libretro format, Action Replay codes).
        Names are compared without bracket tags and punctuation ("Burning Rangers (Europe).chd" ~
        "Burning Rangers (USA).cht"); the same region is preferred, files in the RetroArch save format
@@ -624,6 +633,33 @@ static void MenuTestInit() {
   }
   printf("MENUTEST: open at frame %ld, %zu tokens\n", g_menuTestOpenAt, g_menuTest.size());
 }
+/* Diagnostic (handheld use): a rotating ring of savestates, written every YABA_AUTOSAVE_INTERVAL emulation
+   frames to YABA_AUTOSAVE_DIR (YABA_AUTOSAVE_SLOTS slots, default 10). Pure CPU memory-to-disk -- no GPU
+   readback, no extra Vulkan submit -- unlike the frame-dump approaches tried first (every-frame or even
+   every-4th-frame GPU readback measured a ~200-270ms fixed stall per call on real Mali hardware, crushing
+   fps to single digits; this has no such path at all). The idea: a human cannot react fast enough to
+   savestate the exact instant of a flash that lasts a few frames, so instead keep a rolling window of
+   recent states automatically; whichever slot lands closest to "just now" can be loaded on the rig
+   afterward (YABA_LOADSTATE) and frame-dumped to scan for the artifact, without needing to catch it live. */
+static void AutoSaveStep(void) {
+  static int interval = -1, slots = 10, slot = 0;
+  static unsigned long frame = 0;
+  if (interval < 0) {
+    const char * e = getenv("YABA_AUTOSAVE_INTERVAL");
+    interval = (e && atoi(e) > 0) ? atoi(e) : 0;   /* 0 = off */
+    const char * s = getenv("YABA_AUTOSAVE_SLOTS");
+    if (s && atoi(s) > 0) slots = atoi(s);
+  }
+  if (interval <= 0) return;
+  if ((frame++ % (unsigned long)interval) != 0) return;
+  const char * dir = getenv("YABA_AUTOSAVE_DIR");
+  char name[512];
+  snprintf(name, sizeof(name), "%s/autosave-%02d.yss", dir ? dir : ".", slot);
+  const int ret = YabSaveState(name);
+  printf("AUTOSAVE: slot %d -> %s (%d)\n", slot, name, ret); fflush(stdout);
+  slot = (slot + 1) % slots;
+}
+
 static void InputScriptStep(void) {
   MenuTestInit();
   if (g_menuTestOpenAt >= 0 && (long)g_inputFrame == g_menuTestOpenAt && g_evToggleMenu != 0) {
@@ -1279,6 +1315,7 @@ int main(int argc, char** argv)
       PerfFrameBegin();
       YabauseExec(); // exec one frame
       PerfFrameEnd();
+      AutoSaveStep();   /* diagnostic: rotating savestate ring (YABA_AUTOSAVE_INTERVAL), off by default */
       RA_DoFrame();
     }
   }

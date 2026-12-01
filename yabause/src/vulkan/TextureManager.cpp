@@ -85,6 +85,7 @@ extern "C" int g_texcache_persist;
 extern u32 v2_page_seq[128];
 extern u32 v2_wseq;
 extern u32 v2_flush_seq;
+extern "C" u32 Vdp2RamSnapGen(void);   /* generation of the currently-bound Vdp2RamSnap[] slot (vdp2.cpp) */
 
 void TextureManager::reset() {
   _currentX = 0;
@@ -241,9 +242,16 @@ bool TextureManager::isBlankHit(uint64_t key) {
 }
 
 int TextureManager::isCachedP(uint64_t key, TextureCache * c, uint32_t srcaddr, uint32_t srclen, uint32_t extra, int cramdep) {
-  /* Stamp for a following addCacheP: taken BEFORE the tile is decoded, so a write that lands during the decode makes the
-     entry stale at its next lookup instead of being missed. */
-  _pendGen = __atomic_load_n(&v2_wseq, __ATOMIC_ACQUIRE);
+  /* Stamp for a following addCacheP: the generation of the Vdp2RamSnap[] slot this decode is actually
+     reading from, NOT the live v2_wseq. Under GPU frame-set pipelining the render thread can still be
+     decoding an older slot while the emulation thread has already raced ahead and bumped v2_wseq for a
+     newer one; stamping with the live value would mark the entry fresh relative to a generation it was
+     never decoded against, letting later lookups wrongly reuse it once the real (older) slot's data is
+     stale. Still conservative for a write that lands mid-decode: that write bumps v2_page_seq above
+     THIS slot's own gen too (Vdp2RamSnapshot's per-page Vdp2MarkVramWrite already covers pages copied
+     into a slot at snapshot time, and any later direct write goes through Vdp2MarkVramWrite as well),
+     so Vdp2RangeClean still catches it at the next lookup. */
+  _pendGen = Vdp2RamSnapGen();
   _pendSrcAddr = srcaddr; _pendSrcLen = srclen; _pendExtra = extra; _pendCramDep = (uint8_t)cramdep; _pendCramGen = _cramSeq;
   g_ts_unit = 2;
   const TextureCache * it = _texCacheP.find(key);

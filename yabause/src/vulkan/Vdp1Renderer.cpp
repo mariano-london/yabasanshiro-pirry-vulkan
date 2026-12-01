@@ -609,8 +609,14 @@ void Vdp1Renderer::createAltSet() {
 
 void Vdp1Renderer::selectNextSet() {
   if (!vdual) return;
+  /* Track VIDVulkan's own frame-set index rather than toggling independently: see the long comment on
+     VIDVulkan::GetFrameSetCur(). A no-op when they already agree (a VDP1 draw dispatched more than once
+     within the same VDP2 frame set, which direct-draw mode allows), otherwise jumps straight to the
+     correct slot -- this also self-heals a prior desync instead of just avoiding new ones. */
+  const int next = vulkan->GetFrameSetCur();
+  if (next == vcur) return;
   saveSet(vsets[vcur]);
-  vcur ^= 1;
+  vcur = next;
   loadSet(vsets[vcur]);
 }
 
@@ -763,7 +769,20 @@ void Vdp1Renderer::erase() {
 
   VkRenderPassBeginInfo renderPassBeginInfo = vks::initializers::renderPassBeginInfo();
   renderPassBeginInfo.renderPass = offscreenPass.renderPass;
-  renderPassBeginInfo.framebuffer = offscreenPass.frameBuffer[readframe];
+  /* Was [readframe] -- the buffer currently displayed/composited -- instead of [drawframe], the back
+     buffer the real sprite draw (below, ~line 888) targets. Real VDP1 double-buffering erases the BACK
+     buffer in preparation for the next frame; erasing the front buffer wipes whatever is on screen right
+     now, out from under the compositor, whenever an erase-write event lands before the next change()
+     swap. Root cause of a content-dependent, roughly-periodic dropout on Sega Rally (VDP1 sprites/HUD
+     vanish for a frame, showing only the VDP2 background) found 2026-12-01. */
+  renderPassBeginInfo.framebuffer = offscreenPass.frameBuffer[drawframe];
+  /* Deliberately does NOT touch hasDrawn[] -- see the comment in the header on why erase() must not be
+     the thing that marks a slot "not ready": it always runs immediately before change() in the same
+     VBlank-OUT event, so it would stomp the flag right before change() checks it. */
+  { static long lo=-2,hi=-2; if(lo==-2){const char*e=getenv("YABA_VK_LAYERDUMP"); if(e&&sscanf(e,"%ld,%ld",&lo,&hi)==2){}else{lo=hi=-1;}}
+    if(lo>=0 && (long)vulkan->GetFrameCount()>=lo && (long)vulkan->GetFrameCount()<=hi){
+      fprintf(stderr,"ERASE frame=%llu readframe=%d drawframe=%d\n",(unsigned long long)vulkan->GetFrameCount(),readframe,drawframe); fflush(stderr);
+    } }
   renderPassBeginInfo.renderArea.extent.width = offscreenPass.width;
   renderPassBeginInfo.renderArea.extent.height = offscreenPass.height;
   renderPassBeginInfo.clearValueCount = 2;
@@ -821,11 +840,151 @@ void Vdp1Renderer::erase() {
   //vkDeviceWaitIdle(device);
 }
 
+long Vdp1Renderer::getFrameBufferImageFrameCount() { return (long)vulkan->GetFrameCount(); }
+
+/* Diagnostic (2026-12-01): a real GPU readback of readframe's actual texel content, to settle whether the
+   alpha channel (which draw_framebuffer.frag decodes as Saturn sprite priority, low 3 bits, 0 = invisible)
+   genuinely differs between a good and a blank-VDP1 frame, or whether the texture content is identical and
+   the discard must be happening for some other reason. Self-contained one-shot command buffer + its own
+   fence, separate from the renderer's own per-frame submission ring, since this is rig-only and gated
+   behind YABA_VK_LAYERDUMP -- never meant to run on the handheld (GPU readback is the mechanism already
+   proven catastrophic on real Mali hardware tonight).
+
+   Deferred to a post-submit window (2026-12-01, second pass): this function is called from
+   getFrameBufferImage(), which runs DURING Vdp2DrawScreens() -- i.e. while frame N's command buffer is
+   still being RECORDED, not yet submitted (YABA_VK_MERGE_SUBMITS=2 merges VDP1/VDP2 work into that same
+   buffer). A readback run inline here reads pre-render state regardless of whether the frame is actually
+   good or bad -- confirmed: frame 16 (visibly a full HUD on screen) read back as solid black RGB / flat
+   uniform alpha, identical in shape to frame 17 (actually blank), so a same-frame readback can't
+   distinguish the two cases at all. Fix: capture (frame, readframe) here, but only perform the GPU copy
+   for the PREVIOUS captured frame -- by the time THIS call runs, that previous field's DrawEnd() (and
+   therefore its submission) has already happened, since DrawStart->DrawScreens->DrawEnd is strictly
+   sequential, single CPU thread, one field at a time (confirmed earlier tonight: no std::thread anywhere
+   in vulkan/ or retro_arena/). completePending() then waits on a fence that genuinely exists. */
+void Vdp1Renderer::logFrameBufferAlpha() {
+  static long lo=-2,hi=-2; if(lo==-2){const char*e=getenv("YABA_VK_LAYERDUMP"); if(e&&sscanf(e,"%ld,%ld",&lo,&hi)==2){}else{lo=hi=-1;}}
+  long fc = getFrameBufferImageFrameCount();
+
+  static bool pendingValid = false;
+  static long pendingFrame = -1;
+  static int pendingReadframe = -1;
+
+  const bool doReadbackNow = pendingValid;
+  const long readbackFc = pendingFrame;
+  const int readbackReadframe = pendingReadframe;
+
+  pendingValid = (lo>=0 && fc>=lo && fc<=hi);
+  pendingFrame = fc;
+  pendingReadframe = readframe;
+
+  if (!doReadbackNow) return;
+
+  completePending();   /* the PREVIOUS field's submission (readbackFc) has definitely happened by now */
+
+  VkDevice device = vulkan->getDevice();
+  const uint32_t w = (uint32_t)offscreenPass.width, h = (uint32_t)offscreenPass.height;
+  const VkDeviceSize size = (VkDeviceSize)w * h * 4;
+
+  static VkBuffer buf = VK_NULL_HANDLE;
+  static VkDeviceMemory mem = VK_NULL_HANDLE;
+  static VkDeviceSize bufSize = 0;
+  if (buf == VK_NULL_HANDLE || bufSize < size) {
+    if (buf != VK_NULL_HANDLE) vkDestroyBuffer(device, buf, nullptr);
+    if (mem != VK_NULL_HANDLE) vkFreeMemory(device, mem, nullptr);
+    VkBufferCreateInfo bi{}; bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = size; bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    vkCreateBuffer(device, &bi, nullptr, &buf);
+    VkMemoryRequirements mr; vkGetBufferMemoryRequirements(device, buf, &mr);
+    VkMemoryAllocateInfo ai{}; ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = mr.size;
+    ai.memoryTypeIndex = vulkan->findMemoryType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    vkAllocateMemory(device, &ai, nullptr, &mem);
+    vkBindBufferMemory(device, buf, mem, 0);
+    bufSize = size;
+  }
+
+  VkCommandBufferAllocateInfo cbai{}; cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  cbai.commandPool = _command_pool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
+  VkCommandBuffer cb;
+  vkAllocateCommandBuffers(device, &cbai, &cb);
+  VkCommandBufferBeginInfo bgi{}; bgi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  bgi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  vkBeginCommandBuffer(cb, &bgi);
+
+  VkImage img = offscreenPass.color[readbackReadframe].image;
+  VkImageMemoryBarrier b{}; b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+  b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  b.image = img; b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+  b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT; b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+  b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+
+  VkBufferImageCopy rg{}; rg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }; rg.imageExtent = { w, h, 1 };
+  vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &rg);
+
+  b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT; b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+  b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+  vkEndCommandBuffer(cb);
+
+  VkFenceCreateInfo fi{}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+  VkFence fence; vkCreateFence(device, &fi, nullptr, &fence);
+  VkSubmitInfo si{}; si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+  vkQueueSubmit(vulkan->getVulkanQueue(), 1, &si, fence);
+  vkWaitForFences(device, 1, &fence, VK_TRUE, 5000000000ull);
+  vkDestroyFence(device, fence, nullptr);
+  vkFreeCommandBuffers(device, _command_pool, 1, &cb);
+
+  void * p = nullptr;
+  vkMapMemory(device, mem, 0, size, 0, &p);
+  const unsigned char * px = (const unsigned char *)p;
+  uint64_t total = (uint64_t)w * h, nonzeroAlpha = 0, nonzeroRgb = 0;
+  uint64_t prioSum = 0;
+  for (uint64_t k = 0; k < total; k++) {
+    const unsigned char a = px[k*4+3];
+    if (a != 0) { nonzeroAlpha++; prioSum += (a & 0x07); }
+    if (px[k*4+0] || px[k*4+1] || px[k*4+2]) nonzeroRgb++;
+  }
+  vkUnmapMemory(device, mem);
+
+  fprintf(stderr, "FBALPHA frame=%ld readframe=%d totalPx=%llu nonzeroAlpha=%llu nonzeroRgb=%llu avgPrioOfNonzero=%.3f\n",
+    readbackFc, readbackReadframe, (unsigned long long)total, (unsigned long long)nonzeroAlpha, (unsigned long long)nonzeroRgb,
+    nonzeroAlpha ? (double)prioSum / (double)nonzeroAlpha : -1.0);
+  fflush(stderr);
+
+  const char * dumpDir = getenv("YABA_VK_FBALPHA_DUMP_DIR");
+  if (dumpDir) {
+    char name[512];
+    snprintf(name, sizeof(name), "%s/fbalpha-frame%06ld-rf%d.ppm", dumpDir, readbackFc, readbackReadframe);
+    FILE * f = fopen(name, "wb");
+    if (f) {
+      fprintf(f, "P6\n%u %u\n255\n", w, h);
+      for (uint64_t k = 0; k < total; k++) fwrite(&px[k*4], 1, 3, f);
+      fclose(f);
+    }
+    char aname[512];
+    snprintf(aname, sizeof(aname), "%s/fbalpha-frame%06ld-rf%d-alpha.pgm", dumpDir, readbackFc, readbackReadframe);
+    FILE * af = fopen(aname, "wb");
+    if (af) {
+      fprintf(af, "P5\n%u %u\n255\n", w, h);
+      for (uint64_t k = 0; k < total; k++) fputc(px[k*4+3], af);
+      fclose(af);
+    }
+  }
+}
+
 void Vdp1Renderer::change() {
+  { static long lo=-2,hi=-2; if(lo==-2){const char*e=getenv("YABA_VK_LAYERDUMP"); if(e&&sscanf(e,"%ld,%ld",&lo,&hi)==2){}else{lo=hi=-1;}}
+    if(lo>=0 && (long)vulkan->GetFrameCount()>=lo && (long)vulkan->GetFrameCount()<=hi){
+      fprintf(stderr,"CHANGE frame=%llu readframe=%d drawframe=%d hasDrawn[0]=%d hasDrawn[1]=%d blocked=%d\n",
+        (unsigned long long)vulkan->GetFrameCount(),readframe,drawframe,hasDrawn[0],hasDrawn[1],!hasDrawn[drawframe]); fflush(stderr);
+    } }
+  if (!hasDrawn[drawframe]) return;   /* see hasDrawn[] comment in the header */
   u32 current_drawframe = 0;
   current_drawframe = drawframe;
   drawframe = readframe;
   readframe = current_drawframe;
+  hasDrawn[drawframe] = false;   /* the slot just promoted to drawframe needs its own fresh draw before it can be shown */
 }
 
 #define TESS_COUNT (8)
@@ -836,6 +995,10 @@ void Vdp1Renderer::drawEnd(void) {
 
   if (currentPipeLine == nullptr) {
     int fi = drawframe;
+    /* A legitimately-empty draw call still completes this slot's tenure as drawframe -- mark it, or
+       change() would refuse to ever swap this slot in again (the exact cause of a permanent on-device
+       freeze from an earlier, unguarded version of this fix, found 2026-12-01). */
+    hasDrawn[drawframe] = true;
     return;
   }
 
@@ -915,6 +1078,11 @@ void Vdp1Renderer::drawEnd(void) {
   //vkCmdBindDescriptorSets(drawCmdBuffers[i], VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayouts.shaded, 0, 1, &descriptorSets.offscreen, 0, NULL);
   //vkCmdBindPipeline(drawCmdBuffers[i], VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines.shadedOffscreen);
 
+  { static long lo=-2,hi=-2; if(lo==-2){const char*e=getenv("YABA_VK_LAYERDUMP"); if(e&&sscanf(e,"%ld,%ld",&lo,&hi)==2){}else{lo=hi=-1;}}
+    if(lo>=0 && (long)vulkan->GetFrameCount()>=lo && (long)vulkan->GetFrameCount()<=hi){
+      size_t nonzero=0; for(size_t k=0;k<piplelines.size();k++) if(piplelines[k]->vertexSize>0) nonzero++;
+      fprintf(stderr,"VDP1DRAW frame=%llu piplelines=%zu nonzero=%zu readframe=%d drawframe=%d vcur=%d\n",(unsigned long long)vulkan->GetFrameCount(),piplelines.size(),nonzero,readframe,drawframe,vcur); fflush(stderr);
+    } }
   for (uint32_t i = 0; i < piplelines.size(); i++) {
 
     if (piplelines[i]->vertexSize > 0) {
@@ -1014,6 +1182,7 @@ void Vdp1Renderer::drawEnd(void) {
   }
   offscreenPass.color[drawframe].updated = true;
   offscreenPass.color[drawframe].readed = false;
+  hasDrawn[drawframe] = true;   /* redrawn -- see hasDrawn[] comment in the header */
 
   //YabaQueueWaitIdle(vulkan->getVulkanQueue());
   //vkDeviceWaitIdle(device);

@@ -120,6 +120,13 @@ extern "C" {
     VIDVulkan::getInstance()->setRenderer(&r);
   }
   void VIDVulkanDeInit(void) { VIDVulkan::getInstance()->deInit(); }
+  /* Diagnostic accessor (2026-12-01): lets Window.cpp's frame-dump code tag each dumped PPM with the SAME
+     frame count used by the ERASE/CHANGE/VDP1DRAW emulation-side diagnostics (VIDVulkan::frameCount,
+     incremented in Vdp2DrawEnd()). The dump's own counter (Window::_fd_frame, incremented once per present
+     call in Window.cpp) is a SEPARATE counter from a different layer -- they were never verified to be the
+     same number for the same field, and treating them as interchangeable all night may have misaligned
+     which image a given ERASE/CHANGE log line actually corresponds to. */
+  unsigned long long VIDVulkanGetFrameCount(void) { return (unsigned long long)VIDVulkan::getInstance()->GetFrameCount(); }
   void VIDVulkanResize(int originx, int originy, unsigned int w, unsigned int h, int on, int aspect_rate_mode) { VIDVulkan::getInstance()->resize(originx, originy, w, h, on, aspect_rate_mode); }
   int VIDVulkanIsFullscreen(void) { return VIDVulkan::getInstance()->isFullscreen(); }
   int VIDVulkanVdp1Reset(void) { return VIDVulkan::getInstance()->Vdp1Reset(); }
@@ -1038,6 +1045,20 @@ void VIDVulkan::Vdp2DrawEnd(void)
                originx + renderWidth  > (int)_renderer->getWindow()->GetVulkanSurfaceSize().width ||
                originy + renderHeight > (int)_renderer->getWindow()->GetVulkanSurfaceSize().height)
                   ? "  *** FIT OVERFLOWS THE SURFACE ***" : "");
+      /* Diagnostic (2026-12-01, LOGGING ONLY): per-bucket batch count breakdown, to find exactly which
+         priority bucket gains/loses an entry each frame -- the alternating total (e.g. 3/2) by itself
+         doesn't say which bucket or layer is responsible. */
+      fprintf(stderr, "VKFRAMEBUCKETS %d:", frameCount);
+      for (size_t li = 0; li < layers.size(); li++) {
+        if (layers[li].size() > 0) {
+          fprintf(stderr, " [%zu]=%zu(", li, layers[li].size());
+          for (size_t j = 0; j < layers[li].size(); j++) {
+            fprintf(stderr, "%s%d", j ? "," : "", (int)layers[li][j]->prgid);
+          }
+          fprintf(stderr, ")");
+        }
+      }
+      fprintf(stderr, "\n");
       fflush(stderr);
     }
   }
@@ -1196,6 +1217,10 @@ void VIDVulkan::Vdp2DrawEnd(void)
 
           if (layers[i][j]->blendmode != 0 && fbRendered == false) {
             to = i;
+            { static long lo=-2,hi=-2; if(lo==-2){const char*e=getenv("YABA_VK_LAYERDUMP"); if(e&&sscanf(e,"%ld,%ld",&lo,&hi)==2){}else{lo=hi=-1;}}
+              if(lo>=0 && (long)frameCount>=lo && (long)frameCount<=hi){
+                fprintf(stderr,"FBRENDERDRAW frame=%u bucket=%u from=%d to=%d disptoggle=%d\n",frameCount,i,from,to,Vdp1External.disptoggle); fflush(stderr);
+              } }
             if (Vdp1External.disptoggle & 0x01) {
               if (isDestinationAlpha) {
                 fbRender->drawWithDestAlphaMode(fixVdp2Regs, _command_buffers[fi], from, to);
@@ -1338,6 +1363,10 @@ void VIDVulkan::Vdp2DrawEnd(void)
       model = glm::translate(model, glm::vec3(0.0f, 0.0f, 0.1));
 
     }
+    { static long lo=-2,hi=-2; if(lo==-2){const char*e=getenv("YABA_VK_LAYERDUMP"); if(e&&sscanf(e,"%ld,%ld",&lo,&hi)==2){}else{lo=hi=-1;}}
+      if(lo>=0 && (long)frameCount>=lo && (long)frameCount<=hi){
+        fprintf(stderr,"FINALFBDRAW frame=%u from=%d disptoggle=%d\n",frameCount,from,Vdp1External.disptoggle); fflush(stderr);
+      } }
     if (Vdp1External.disptoggle & 0x01) {
       if (isDestinationAlpha) {
         fbRender->drawWithDestAlphaMode(fixVdp2Regs, _command_buffers[fi], from, 10);
@@ -1697,6 +1726,25 @@ void VIDVulkan::Vdp2DrawScreens(void)
   drawNBG1(); vk_lap(11);
   drawNBG0(); vk_lap(12);
   drawRBG0(); vk_lap(13);
+  /* Diagnostic (Sega Rally flash hunt): YABA_VK_LAYERDUMP=lo,hi prints, for frameCount in [lo,hi], which
+     frame set is active and how many vertices each NBG/RBG0 layer slot got this call -- to see directly
+     whether a "bad" frame is one where NBG0-3 (HUD/car text) came back empty while RBG0 (background)
+     didn't, or something else entirely. */
+  {
+    static long lo = -2, hi = -2;
+    if (lo == -2) {
+      const char * e = getenv("YABA_VK_LAYERDUMP");
+      if (e && sscanf(e, "%ld,%ld", &lo, &hi) == 2) {} else { lo = hi = -1; }
+    }
+    if (lo >= 0 && (long)frameCount >= lo && (long)frameCount <= hi) {
+      VdpPipeline * pl[5] = { pipleLineNBG0, pipleLineNBG1, pipleLineNBG2, pipleLineNBG3, pipleLineRBG0 };
+      const char * nm[5] = { "NBG0", "NBG1", "NBG2", "NBG3", "RBG0" };
+      fprintf(stderr, "LAYERDUMP frame=%u frameSet=%d vdp1Vcur=%d vdp1ReadFrame=%d tm=%p rbg=%p :", frameCount, frameSetCur, vdp1 ? vdp1->GetVcur() : -1, vdp1 ? vdp1->GetReadFrame() : -1, (void*)tm, (void*)rbgGenerator);
+      for (int i = 0; i < 5; i++)
+        fprintf(stderr, " %s(ptr=%p verts=%zu)", nm[i], (void*)pl[i], pl[i] ? pl[i]->vertices.size() : (size_t)-1);
+      fprintf(stderr, "\n"); fflush(stderr);
+    }
+  }
 }
 
 void VIDVulkan::Vdp2SetResolution(u16 TVMD)
@@ -2128,6 +2176,8 @@ int VIDVulkan::genPolygon(VdpPipeline ** pipleLine, vdp2draw_struct * input, Cha
 
   }
 
+  { static long lo=-2,hi=-2; if(lo==-2){const char*e=getenv("YABA_VK_LAYERDUMP"); if(e&&sscanf(e,"%ld,%ld",&lo,&hi)==2){}else{lo=hi=-1;}}
+    if(lo>=0 && (long)frameCount>=lo && (long)frameCount<=hi){ fprintf(stderr,"GENPOLY frame=%u frameSet=%d pipleLine=%p *pipleLine=%p factory=%p\n",frameCount,frameSetCur,(void*)pipleLine,(void*)*pipleLine,(void*)pipleLineFactory); fflush(stderr);} }
   if (*pipleLine == NULL) {
     *pipleLine = pipleLineFactory->getPipeline(prg, this, this->tm, this->vm);
   }
@@ -2424,6 +2474,8 @@ int VIDVulkan::genPolygonRbg0(
     }
   }
 
+  { static long lo=-2,hi=-2; if(lo==-2){const char*e=getenv("YABA_VK_LAYERDUMP"); if(e&&sscanf(e,"%ld,%ld",&lo,&hi)==2){}else{lo=hi=-1;}}
+    if(lo>=0 && (long)frameCount>=lo && (long)frameCount<=hi){ fprintf(stderr,"GENPOLY frame=%u frameSet=%d pipleLine=%p *pipleLine=%p factory=%p\n",frameCount,frameSetCur,(void*)pipleLine,(void*)*pipleLine,(void*)pipleLineFactory); fflush(stderr);} }
   if (*pipleLine == NULL) {
     *pipleLine = pipleLineFactory->getPipeline(prg, this, this->tm, this->vm);
   }
@@ -2560,6 +2612,8 @@ void VIDVulkan::drawNBG0() {
     pipleLineNBG0->vertices.clear();
     pipleLineNBG0->indices.clear();
   }
+  { static long lo=-2,hi=-2; if(lo==-2){const char*e=getenv("YABA_VK_LAYERDUMP"); if(e&&sscanf(e,"%ld,%ld",&lo,&hi)==2){}else{lo=hi=-1;}}
+    if(lo>=0 && (long)frameCount>=lo && (long)frameCount<=hi){ fprintf(stderr,"NBG0ENTRY frame=%u frameSet=%d BGON=%04x\n",frameCount,frameSetCur,(unsigned)fixVdp2Regs->BGON); fflush(stderr);} }
 
   for (int i = 0; i < 4; i++) {
     info.char_bank[i] = 0;

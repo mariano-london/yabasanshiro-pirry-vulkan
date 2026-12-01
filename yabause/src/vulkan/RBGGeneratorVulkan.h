@@ -93,6 +93,19 @@ protected:
   uint32_t vramUploadedSeq_[128];
   bool vramFirstUpload_ = true;
 
+  /* Diagnostic (2026-12-01, LOGGING ONLY, zero behavior change): measures how often consecutive
+     update() calls have IDENTICAL rotation parameters and VRAM dirty state, to see whether a future
+     skip-cache (reuse the last RBG0 output texture instead of re-dispatching) would actually fire often
+     enough to matter, before building it. Deliberately does NOT touch dispatch, fences, buffers, or the
+     descriptor set -- this is pure observation on top of the known-good fixY source, specifically to
+     avoid the class of real-hardware resource-lifetime hazard that broke fixAB and fixAC (both touched
+     the dispatch/sync machinery itself; this does not). Per-instance, same reasoning as vramUploadedSeq_
+     above (two RBGGeneratorVulkan instances, one per frame set, must not share "what changed" state). */
+  vdp2rotationparameter_struct diagLastParaA_{};
+  vdp2rotationparameter_struct diagLastParaB_{};
+  uint32_t diagLastVramSeq_[128] = {};
+  bool diagFirstCall_ = true;
+
   vk::PipelineLayout pipelineLayout = nullptr;
   vk::DescriptorPool descriptorPool = nullptr;
   vk::DescriptorSetLayout descriptorSetLayout = nullptr;

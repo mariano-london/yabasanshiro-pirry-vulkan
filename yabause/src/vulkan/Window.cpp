@@ -41,6 +41,11 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 
 #include "VulkanTools.h"
 
+/* Diagnostic accessor (2026-12-01): see the comment on its definition in VIDVulkan.cpp. This toolchain's
+   g++ rejects block-scope "extern \"C\"" function declarations (confirmed with an isolated test file), so
+   the declaration has to live at file scope. */
+extern "C" unsigned long long VIDVulkanGetFrameCount(void);
+
 Window::Window( Renderer * renderer, uint32_t size_x, uint32_t size_y, std::string name, void * nativeWindow )
 {
   
@@ -225,8 +230,12 @@ bool Window::_DumpFrame(const std::vector<VkSemaphore> & wait_semaphores)
 	void * p = nullptr;
 	if( vkMapMemory( dev, _fd_mem, 0, _fd_size, 0, &p ) == VK_SUCCESS ) {
 		const char * dir = getenv("YABA_VK_FRAMEDUMP_DIR");
+		const unsigned long long vidFrame = VIDVulkanGetFrameCount();
 		char name[512];
-		snprintf( name, sizeof(name), "%s/frame-%06llu.ppm", dir ? dir : ".", (unsigned long long)_fd_frame );
+		/* vid<N> is VIDVulkan::frameCount (same counter the ERASE/CHANGE/VDP1DRAW diagnostics use) --
+		   added 2026-12-01 to settle whether it actually matches _fd_frame (Window's own, separate
+		   present-call counter) for the same field; see the comment on VIDVulkanGetFrameCount(). */
+		snprintf( name, sizeof(name), "%s/frame-%06llu-vid%06llu.ppm", dir ? dir : ".", (unsigned long long)_fd_frame, vidFrame );
 		FILE * f = fopen( name, "wb" );
 		if( f ) {
 			fprintf( f, "P6\n%u %u\n255\n", w, h );
@@ -256,6 +265,161 @@ bool Window::_DumpFrame(const std::vector<VkSemaphore> & wait_semaphores)
 	return true;
 }
 
+void Window::_FdWritePPM(const unsigned char * rgb, uint32_t w, uint32_t h, const char * name)
+{
+	FILE * f = fopen( name, "wb" );
+	if( !f ) { LOGI("FRAMEDUMP-AUTO: cannot open %s\n", name); return; }
+	fprintf( f, "P6\n%u %u\n255\n", w, h );
+	fwrite( rgb, 1, (size_t)w * h * 3, f );
+	fclose( f );
+}
+
+/* Converts the mapped BGRA/RGBA readback into RGB bytes stored in the ring slot, and folds the SAME
+   pass into an 8x8-cell average-brightness signature -- no extra readback cost over the old per-N-frame
+   dump, since a full pixel pass already had to happen either way. */
+void Window::_FdComputeSignatureAndStore(const void * mapped, uint32_t w, uint32_t h, int ring_slot)
+{
+	if( (int)_fd_ring_raw.size() <= ring_slot ) _fd_ring_raw.resize( ring_slot + 1 );
+	std::vector<unsigned char> & dst = _fd_ring_raw[ ring_slot ];
+	dst.resize( (size_t)w * h * 3 );
+	const bool bgr = ( _surface_format.format == VK_FORMAT_B8G8R8A8_UNORM || _surface_format.format == VK_FORMAT_B8G8R8A8_SRGB );
+	const unsigned char * src = (const unsigned char *)mapped;
+	uint64_t cellSum[ FD_GRID ] = {}; uint32_t cellCnt[ FD_GRID ] = {};
+	for( uint32_t y = 0; y < h; ++y ) {
+		const uint32_t gy = (y * 8) / h;
+		for( uint32_t x = 0; x < w; ++x ) {
+			const unsigned char * px = src + ((size_t)y * w + x) * 4;
+			unsigned char r = bgr ? px[2] : px[0], g = px[1], b = bgr ? px[0] : px[2];
+			unsigned char * d = &dst[ (size_t)(y * w + x) * 3 ];
+			d[0] = r; d[1] = g; d[2] = b;
+			const uint32_t gx = (x * 8) / w;
+			const uint32_t cell = gy * 8 + gx;
+			cellSum[ cell ] += (uint32_t)r + g + b; cellCnt[ cell ]++;
+		}
+	}
+	for( int i = 0; i < FD_GRID; ++i ) _fd_sig[2][i] = cellCnt[i] ? (uint32_t)(cellSum[i] / (cellCnt[i] * 3)) : 0;
+}
+
+void Window::_FdWriteRing(uint32_t w, uint32_t h)
+{
+	const int n = _fd_ring_full ? FD_RING : _fd_ring_pos;
+	const int start = _fd_ring_full ? _fd_ring_pos : 0;
+	const char * dir = getenv("YABA_VK_FRAMEDUMP_DIR");
+	for( int i = 0; i < n; ++i ) {
+		const int slot = ( start + i ) % FD_RING;
+		if( slot >= (int)_fd_ring_raw.size() || _fd_ring_raw[slot].empty() ) continue;
+		char name[512];
+		snprintf( name, sizeof(name), "%s/event%03d-frame%06llu.ppm", dir ? dir : ".",
+			_fd_event_n, (unsigned long long)_fd_ring_frameno[slot] );
+		_FdWritePPM( _fd_ring_raw[slot].data(), w, h, name );
+	}
+	LOGI("FRAMEDUMP-AUTO: event %03d written, %d frames\n", _fd_event_n, n);
+	_fd_event_n++;
+}
+
+bool Window::_DumpFrameAuto(const std::vector<VkSemaphore> & wait_semaphores)
+{
+	VkDevice dev = _renderer->GetVulkanDevice();
+	const uint32_t w = _surface_size_x, h = _surface_size_y;
+	if( _fd_buf == VK_NULL_HANDLE ) {
+		_fd_size = (VkDeviceSize)w * h * 4;
+		VkBufferCreateInfo bi {}; bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO; bi.size = _fd_size;
+		bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		ErrorCheck( vkCreateBuffer( dev, &bi, nullptr, &_fd_buf ) );
+		YABA_VK_NAME(dev, VK_OBJECT_TYPE_BUFFER, _fd_buf, "_fd_buf");
+		VkMemoryRequirements mr; vkGetBufferMemoryRequirements( dev, _fd_buf, &mr );
+		VkMemoryAllocateInfo ai {}; ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO; ai.allocationSize = mr.size;
+		ai.memoryTypeIndex = FindMemoryTypeIndex( &_renderer->GetVulkanPhysicalDeviceMemoryProperties(), &mr,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+		ErrorCheck( vkAllocateMemory( dev, &ai, nullptr, &_fd_mem ) );
+		ErrorCheck( vkBindBufferMemory( dev, _fd_buf, _fd_mem, 0 ) );
+		VkCommandPoolCreateInfo pi {}; pi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+		pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+		pi.queueFamilyIndex = _renderer->GetVulkanGraphicsQueueFamilyIndex();
+		ErrorCheck( vkCreateCommandPool( dev, &pi, nullptr, &_fd_pool ) );
+		VkSemaphoreCreateInfo si {}; si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+		ErrorCheck( vkCreateSemaphore( dev, &si, nullptr, &_fd_sem ) );
+		VkFenceCreateInfo fi {}; fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+		ErrorCheck( vkCreateFence( dev, &fi, nullptr, &_fd_fence ) );
+		_fd_ring_raw.resize( FD_RING );
+		_fd_ring_frameno.resize( FD_RING, 0 );
+	}
+	VkCommandBufferAllocateInfo cai {}; cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	cai.commandPool = _fd_pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+	VkCommandBuffer cb; ErrorCheck( vkAllocateCommandBuffers( dev, &cai, &cb ) );
+	VkCommandBufferBeginInfo bgi {}; bgi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	bgi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	ErrorCheck( vkBeginCommandBuffer( cb, &bgi ) );
+	VkImage img = _swapchain_images[ _active_swapchain_image_id ];
+	VkImageMemoryBarrier b {}; b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = img;
+	b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+	b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT; b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	b.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	vkCmdPipelineBarrier( cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b );
+	VkBufferImageCopy rg {}; rg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }; rg.imageExtent = { w, h, 1 };
+	vkCmdCopyImageToBuffer( cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, _fd_buf, 1, &rg );
+	b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT; b.dstAccessMask = 0;
+	b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	vkCmdPipelineBarrier( cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b );
+	ErrorCheck( vkEndCommandBuffer( cb ) );
+
+	std::vector<VkPipelineStageFlags> stages( wait_semaphores.size(), VK_PIPELINE_STAGE_TRANSFER_BIT );
+	VkSubmitInfo sub {}; sub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	sub.waitSemaphoreCount = wait_semaphores.size(); sub.pWaitSemaphores = wait_semaphores.data();
+	sub.pWaitDstStageMask = stages.data(); sub.commandBufferCount = 1; sub.pCommandBuffers = &cb;
+	sub.signalSemaphoreCount = 1; sub.pSignalSemaphores = &_fd_sem;
+	ErrorCheck( YabaQueueSubmit( _renderer->GetVulkanQueue(), 1, &sub, _fd_fence ) );
+	VkResult wr = vkWaitForFences( dev, 1, &_fd_fence, VK_TRUE, 5000000000ull );
+	vkResetFences( dev, 1, &_fd_fence );
+	vkFreeCommandBuffers( dev, _fd_pool, 1, &cb );
+	if( wr != VK_SUCCESS ) {
+		LOGI("FRAMEDUMP-AUTO: copy fence wait failed (%d) at frame %llu\n", (int)wr, (unsigned long long)_fd_frame);
+		return true;
+	}
+
+	void * p = nullptr;
+	if( vkMapMemory( dev, _fd_mem, 0, _fd_size, 0, &p ) == VK_SUCCESS ) {
+		/* rotate signature history, then compute the new one in place */
+		for( int i = 0; i < FD_GRID; ++i ) { _fd_sig[0][i] = _fd_sig[1][i]; _fd_sig[1][i] = _fd_sig[2][i]; }
+		const int slot = _fd_ring_pos;
+		_FdComputeSignatureAndStore( p, w, h, slot );
+		_fd_ring_frameno[ slot ] = _fd_frame;
+		vkUnmapMemory( dev, _fd_mem );
+
+		/* trigger check: needs two full frames of history before slot 0/1/2 are all real */
+		if( _fd_frame >= 2 && _fd_frame >= _fd_cooldown_until ) {
+			uint64_t d01 = 0, d12 = 0, d02 = 0;
+			for( int i = 0; i < FD_GRID; ++i ) {
+				d01 += (uint64_t)std::abs( (int)_fd_sig[0][i] - (int)_fd_sig[1][i] );
+				d12 += (uint64_t)std::abs( (int)_fd_sig[1][i] - (int)_fd_sig[2][i] );
+				d02 += (uint64_t)std::abs( (int)_fd_sig[0][i] - (int)_fd_sig[2][i] );
+			}
+			const uint64_t thresh_total = (uint64_t)_fd_thresh * FD_GRID;
+			const uint64_t minD = d01 < d12 ? d01 : d12;
+			if( d01 > thresh_total && d12 > thresh_total && d02 * 10 < minD * 3 && _fd_pending_flush < 0 ) {
+				LOGI("FRAMEDUMP-AUTO: flash detected near frame %llu (d01=%llu d12=%llu d02=%llu thresh=%llu)\n",
+					(unsigned long long)_fd_frame, (unsigned long long)d01, (unsigned long long)d12,
+					(unsigned long long)d02, (unsigned long long)thresh_total);
+				_fd_pending_flush = FD_RING / 3;   /* let a few more frames land in the ring for after-context */
+			}
+		}
+		_fd_ring_pos = ( _fd_ring_pos + 1 ) % FD_RING;
+		if( _fd_ring_pos == 0 ) _fd_ring_full = true;
+
+		if( _fd_pending_flush >= 0 ) {
+			if( _fd_pending_flush == 0 ) {
+				_FdWriteRing( w, h );
+				_fd_cooldown_until = _fd_frame + 120;   /* ~2s at 60fps: don't retrigger on the same event */
+				_fd_pending_flush = -1;
+			} else {
+				_fd_pending_flush--;
+			}
+		}
+	}
+	return true;
+}
+
 void Window::_DeInitFrameDump()
 {
 	VkDevice dev = _renderer->GetVulkanDevice();
@@ -272,7 +436,13 @@ void Window::EndRender( std::vector<VkSemaphore> wait_semaphores )
 {
 	VkResult present_result = VkResult::VK_RESULT_MAX_ENUM;
 
-	if( _fd_every > 0 && _fd_usage_ok ) {
+	if( _fd_auto && _fd_usage_ok ) {
+		if( ( _fd_frame % (uint64_t)_fd_stride ) == 0 ) {
+			_DumpFrameAuto( wait_semaphores );
+			wait_semaphores.assign( 1, _fd_sem );
+		}
+		++_fd_frame;
+	} else if( _fd_every > 0 && _fd_usage_ok ) {
 		if( ( _fd_frame % (uint64_t)_fd_every ) == 0 ) {
 			_DumpFrame( wait_semaphores );
 			wait_semaphores.assign( 1, _fd_sem ); /* present waits on the copy, which waited on the render */
@@ -480,11 +650,20 @@ void Window::_InitSwapchain()
 	{
 		const char * fd = getenv("YABA_VK_FRAMEDUMP");
 		_fd_every = fd ? atoi(fd) : 0;
-		if( _fd_every > 0 ) {
+		const char * fda = getenv("YABA_VK_FRAMEDUMP_AUTO");
+		_fd_auto = ( fda != nullptr && fda[0] == '1' );
+		const char * fdt = getenv("YABA_VK_FRAMEDUMP_THRESH");
+		if( fdt ) _fd_thresh = (unsigned int)atoi(fdt);
+		const char * fds = getenv("YABA_VK_FRAMEDUMP_STRIDE");
+		if( fds && atoi(fds) > 0 ) _fd_stride = (unsigned int)atoi(fds);
+		if( _fd_auto || _fd_every > 0 ) {
 			if( _surface_capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT ) {
 				swapchain_create_info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 				_fd_usage_ok = true;
-				LOGI("FRAMEDUMP: enabled, every %d frames\n", _fd_every);
+				if( _fd_auto )
+					LOGI("FRAMEDUMP-AUTO: enabled, ring=%d thresh=%u stride=%u (flash-detect, writes only on trigger)\n", FD_RING, _fd_thresh, _fd_stride);
+				else
+					LOGI("FRAMEDUMP: enabled, every %d frames\n", _fd_every);
 			} else {
 				LOGI("FRAMEDUMP: requested but surface lacks TRANSFER_SRC; disabled\n");
 			}

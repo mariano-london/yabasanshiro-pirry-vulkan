@@ -725,6 +725,15 @@ void FramebufferRenderer::draw(Vdp2 * fixVdp2Regs, VkCommandBuffer commandBuffer
     }
   }
 
+  { static long lo=-2,hi=-2; if(lo==-2){const char*e=getenv("YABA_VK_LAYERDUMP"); if(e&&sscanf(e,"%ld,%ld",&lo,&hi)==2){}else{lo=hi=-1;}}
+    long fc2 = (long)vulkan->GetFrameCount();
+    if(lo>=0 && fc2>=lo && fc2<=hi){
+      const u8 * prilistDbg = (const u8 *)&fixVdp2Regs->PRISA;
+      fprintf(stderr,"FBRDRAW frame=%ld pgid=%p from=%.3f to=%.3f CCCTL=%04x SPCTL=%04x LNCLEN=%04x pri0..7=%d,%d,%d,%d,%d,%d,%d,%d\n",
+        fc2, (void*)pgid, ubo.from, ubo.to, (unsigned)fixVdp2Regs->CCCTL, (unsigned)fixVdp2Regs->SPCTL, (unsigned)fixVdp2Regs->LNCLEN,
+        prilistDbg[0]&7, prilistDbg[1]&7, prilistDbg[2]&7, prilistDbg[3]&7, prilistDbg[4]&7, prilistDbg[5]&7, prilistDbg[6]&7, prilistDbg[7]&7);
+      fflush(stderr);
+    } }
 
   vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pgid);
 

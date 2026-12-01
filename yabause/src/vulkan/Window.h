@@ -174,6 +174,37 @@ private:
   bool								_DumpFrame(const std::vector<VkSemaphore> & wait_semaphores);
   void								_DeInitFrameDump();
 
+  /* Auto-detect mode (YABA_VK_FRAMEDUMP_AUTO=1): readback + a cheap 8x8-grid brightness signature run
+     EVERY frame (no file I/O), looking for a "flash and revert" pattern -- one frame whose signature
+     jumps far from its neighbours and then returns close to where it was two frames back. On a hit, the
+     last FD_RING raw frames (already sitting in a small fixed-size ring, continuously overwritten) are
+     written out once a few more frames of after-context have been captured. Disk writes only happen on
+     an actual detection, so a clean run costs zero file I/O -- unlike YABA_VK_FRAMEDUMP=N, which can miss
+     a flash that lasts only a few frames, or (at N=1) tanks fps by writing every single frame. */
+  static const int FD_RING = 12;
+  static const int FD_GRID = 64;   /* 8x8 */
+  bool								_fd_auto = false;
+  unsigned int						_fd_thresh = 40;   /* per-cell avg-brightness-units; tune via YABA_VK_FRAMEDUMP_THRESH */
+  /* The full-resolution GPU readback + fence round trip was measured CHEAP on the rig (lavapipe, a
+     software rasterizer sharing CPU/RAM) but crushed real Mali-G52 hardware to ~3-5 fps even run every
+     frame -- the rig cannot predict this cost at all, it is real-hardware-only. _fd_stride (default 1,
+     i.e. every frame) lets the readback run only every Nth frame instead, to find a rate that is both
+     affordable AND dense enough to still likely catch a flash that lasts only a few frames. Tune via
+     YABA_VK_FRAMEDUMP_STRIDE. */
+  unsigned int						_fd_stride = 1;
+  std::vector<std::vector<unsigned char>>	_fd_ring_raw;   /* FD_RING slots, each w*h*3 RGB bytes */
+  std::vector<uint64_t>				_fd_ring_frameno;   /* which _fd_frame each ring slot holds */
+  int								_fd_ring_pos = 0;
+  bool								_fd_ring_full = false;
+  uint32_t							_fd_sig[3][FD_GRID] = {};   /* [0]=two frames back, [1]=one frame back, [2]=current */
+  int								_fd_pending_flush = -1;   /* >=0: frames left to capture before writing the ring */
+  int								_fd_event_n = 0;
+  uint64_t							_fd_cooldown_until = 0;
+  bool								_DumpFrameAuto(const std::vector<VkSemaphore> & wait_semaphores);
+  void								_FdComputeSignatureAndStore(const void * mapped, uint32_t w, uint32_t h, int ring_slot);
+  void								_FdWriteRing(uint32_t w, uint32_t h);
+  void								_FdWritePPM(const unsigned char * rgb, uint32_t w, uint32_t h, const char * name);
+
 
 #if USE_FRAMEWORK_GLFW
   GLFWwindow						*	_glfw_window = nullptr;
