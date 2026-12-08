@@ -93,6 +93,18 @@ protected:
   uint32_t vramUploadedSeq_[128];
   bool vramFirstUpload_ = true;
 
+  /* 2026-12-06: the compute dispatch submit in update() used to call the synchronous YabaVkSubmit,
+     which blocks the CPU on vkWaitForFences until the Mali-G52 finishes the shader every single call
+     (measured ~58 ms/s during RBG0-heavy Sega Rally play -- the dominant cost in the whole renderer,
+     ~200x every other submit's wait combined). The result is already handed to downstream GPU work via
+     getCompleteSemaphore() (a real GPU-side wait, unaffected by this change), so the CPU never actually
+     needed to block here. update() is now async: it submits, stores the fence, and waits on the PREVIOUS
+     call's fence (via YabaVkWaitFence) before touching tex_surface/the command buffer again, instead of
+     waiting on this call's own fence immediately. This overlaps the compute shader's GPU time with
+     whatever CPU work happens between two update() calls on this instance, the same pattern already used
+     by Vdp1Renderer::erase/drawEnd and VIDVulkan::Vdp2DrawEnd main. */
+  VkFence pendingFence_ = VK_NULL_HANDLE;
+
   vk::PipelineLayout pipelineLayout = nullptr;
   vk::DescriptorPool descriptorPool = nullptr;
   vk::DescriptorSetLayout descriptorSetLayout = nullptr;

@@ -2708,6 +2708,11 @@ void YabaVkInitColorImage(VkDevice device, VkQueue queue, uint32_t queueFamily, 
    in the log instead of silently wedging the queue. */
 void YabaVkSubmit(VkDevice device, VkQueue queue,
                   const VkSubmitInfo * submit_info, const char * tag);
+
+/* Same reasoning as YabaVkSubmit above: declared in vulkan/Shared.h, forward-declared here
+   so this translation unit does not have to pull that header in. */
+void YabaVkSubmitAsync(VkDevice device, VkQueue queue, const VkSubmitInfo * submit_info, const char * tag, VkFence * out);
+void YabaVkWaitFence(VkDevice device, VkFence fence, const char * tag);
 #include <iostream>
 
 #define VK_CHECK_RESULT(f)																				\
@@ -2732,6 +2737,12 @@ RBGGeneratorVulkan::RBGGeneratorVulkan() {
 }
 
 RBGGeneratorVulkan::~RBGGeneratorVulkan() {
+  /* See resize()'s matching flush: without this, a pendingFence_ left over from the last update()
+     call before teardown would leak the underlying VkFence (never destroyed by YabaVkWaitFence). */
+  if (pendingFence_ != VK_NULL_HANDLE && vulkan != nullptr) {
+    YabaVkWaitFence(vulkan->getDevice(), pendingFence_, "RBGGeneratorVulkan::update compute (destructor flush)");
+    pendingFence_ = VK_NULL_HANDLE;
+  }
   delete rbgUniformParam;
 }
 
@@ -3004,6 +3015,14 @@ void RBGGeneratorVulkan::resize(int width, int height) {
      VIDVulkan::Vdp2DrawStart, i.e. on every resolution or mode change. */
   YabaQueueWaitIdle(vulkan->getVulkanQueue());
 
+  /* The queue is already idle above, so this returns immediately -- it only exists to destroy the
+     fence object itself and clear pendingFence_, so resize() never leaves a fence handle leaked or
+     a later update() call waiting on a fence from before the resize. */
+  if (pendingFence_ != VK_NULL_HANDLE) {
+    YabaVkWaitFence(device, pendingFence_, "RBGGeneratorVulkan::update compute (resize flush)");
+    pendingFence_ = VK_NULL_HANDLE;
+  }
+
   if (tex_surface[0].image) d.destroyImage(tex_surface[0].image);
   if (tex_surface[0].view) d.destroyImageView(tex_surface[0].view);
   if (tex_surface[0].mem) d.freeMemory(tex_surface[0].mem);
@@ -3124,6 +3143,14 @@ void RBGGeneratorVulkan::update(VIDVulkan::RBGDrawInfo * rbg, const vdp2rotation
 
   VkDevice device = vulkan->getDevice();
   vk::Device d(device);
+
+  /* See the comment on pendingFence_ in the header: resolve the PREVIOUS call's compute job before this
+     call reuses tex_surface/the command buffer/descriptor sets, instead of blocking on this call's own
+     job immediately after submitting it below. */
+  if (pendingFence_ != VK_NULL_HANDLE) {
+    YabaVkWaitFence(device, pendingFence_, "RBGGeneratorVulkan::update compute (deferred wait)");
+    pendingFence_ = VK_NULL_HANDLE;
+  }
 
   vk::Pipeline CurrentPipeline = nullptr;
 
@@ -4594,15 +4621,20 @@ void RBGGeneratorVulkan::update(VIDVulkan::RBGDrawInfo * rbg, const vdp2rotation
   computeSubmitInfo.signalSemaphoreCount = 1;
   computeSubmitInfo.pSignalSemaphores = &semaphores.complete;
   tex_surface[texindex].rendered = true;
-  /* This submit used to be fire-and-forget. It signals semaphores.complete,
-     which the VDP1/VDP2 submits wait on, so if this compute job dies on the
-     GPU everything downstream waits for a semaphore that is never signalled
-     and the renderer hangs with no error reported anywhere. */
+  /* This submit used to be fire-and-forget, then (2026-12-01) was made to wait synchronously here
+     because it signals semaphores.complete, which the VDP1/VDP2 submits wait on: if this compute job
+     dies on the GPU, everything downstream would otherwise wait forever on a semaphore that is never
+     signalled, with no error reported anywhere. That synchronous wait is what measured ~58 ms/s of CPU
+     block time. Failure detection does not need to happen before this function returns -- it only needs
+     to happen before pendingFence_ is reused -- so (2026-12-06) the wait itself moved to the top of the
+     NEXT update() call (see pendingFence_ in the header), which still catches a dead job and still
+     prevents the command buffer/descriptor sets from being touched while the job may be in flight, but
+     lets the CPU and the Mali-G52 overlap instead of serialising on every single call. */
   {
     const vk::SubmitInfo si = computeSubmitInfo;
-    YabaVkSubmit(vulkan->getDevice(), (VkQueue)queue,
+    YabaVkSubmitAsync(vulkan->getDevice(), (VkQueue)queue,
                  reinterpret_cast<const VkSubmitInfo *>(&si),
-                 "RBGGeneratorVulkan::update compute");
+                 "RBGGeneratorVulkan::update compute", &pendingFence_);
   }
   
   

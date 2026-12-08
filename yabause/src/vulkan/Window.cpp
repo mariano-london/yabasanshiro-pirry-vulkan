@@ -454,9 +454,15 @@ void Window::_InitSwapchain()
 		ErrorCheck( vkGetPhysicalDeviceSurfacePresentModesKHR( _renderer->GetVulkanPhysicalDevice(), _surface, &present_mode_count, nullptr ) );
 		std::vector<VkPresentModeKHR> present_mode_list( present_mode_count );
 		ErrorCheck( vkGetPhysicalDeviceSurfacePresentModesKHR( _renderer->GetVulkanPhysicalDevice(), _surface, &present_mode_count, present_mode_list.data() ) );
+		bool hasMailbox = false, hasRelaxed = false;
 		for( auto m : present_mode_list ) {
-			if( m == VK_PRESENT_MODE_MAILBOX_KHR ) present_mode = m;
+			if( m == VK_PRESENT_MODE_MAILBOX_KHR ) hasMailbox = true;
+			if( m == VK_PRESENT_MODE_FIFO_RELAXED_KHR ) hasRelaxed = true;
 		}
+		if( hasMailbox ) present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+		else if( hasRelaxed ) present_mode = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+		LOGI("PRESENTMODE: chosen=%d (0=FIFO,1=MAILBOX,2=FIFO_RELAXED) mailbox_avail=%d relaxed_avail=%d\n",
+			(int)present_mode, (int)hasMailbox, (int)hasRelaxed);
 	}
 
 	VkSwapchainCreateInfoKHR swapchain_create_info {};
