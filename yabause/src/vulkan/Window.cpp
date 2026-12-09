@@ -717,6 +717,11 @@ void Window::_InitRenderPass()
 	/* Pipelines drawn into this pass have stencilTestEnable = TRUE (VdpPipeline.cpp), so the stencil must start
 	   defined: CLEAR (value 0 comes from the begin info), not DONT_CARE = "garbage" on a tile-based GPU. */
 	attachments[ 1 ].stencilLoadOp				= VK_ATTACHMENT_LOAD_OP_CLEAR;
+	/* 2026-12-08: device-tested DONT_CARE here (report-optimization-rk3566.txt Stage 3) and it made Sega
+	   Rally's artifacts MORE visible. Root cause: the "keep" pass built right after this one (below)
+	   shares this same attachments[1] struct and only overrides loadOp, not storeOp -- its
+	   stencilLoadOp = LOAD depends on THIS pass having actually stored stencil data for it to load.
+	   DONT_CARE here breaks that handoff. Left as STORE; see the keep-pass comment below. */
 	attachments[ 1 ].stencilStoreOp				= VK_ATTACHMENT_STORE_OP_STORE;
 	attachments[ 1 ].initialLayout				= VK_IMAGE_LAYOUT_UNDEFINED;
 	attachments[ 1 ].finalLayout				= VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;

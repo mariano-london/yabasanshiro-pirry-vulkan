@@ -2798,6 +2798,7 @@ void RBGGeneratorVulkan::init(VIDVulkan * vulkan, int width, int height) {
 
   //queue = vk::Queue(vulkan->getVulkanQueue()); //d.getQueue(vulkan->getVulkanComputeQueueFamilyIndex(), 0);
   queue = d.getQueue(vulkan->getVulkanComputeQueueFamilyIndex(), 0);
+  gpuTimer.init(device, vulkan->getPhysicalDevice(), (VkQueue)queue, vulkan->getVulkanComputeQueueFamilyIndex(), "rbg0");
 
   semaphores.ready = d.createSemaphore({});
   semaphores.complete = d.createSemaphore({});
@@ -3150,6 +3151,7 @@ void RBGGeneratorVulkan::update(VIDVulkan::RBGDrawInfo * rbg, const vdp2rotation
   if (pendingFence_ != VK_NULL_HANDLE) {
     YabaVkWaitFence(device, pendingFence_, "RBGGeneratorVulkan::update compute (deferred wait)");
     pendingFence_ = VK_NULL_HANDLE;
+    gpuTimer.collect();
   }
 
   vk::Pipeline CurrentPipeline = nullptr;
@@ -4533,7 +4535,8 @@ void RBGGeneratorVulkan::update(VIDVulkan::RBGDrawInfo * rbg, const vdp2rotation
 
   auto c = vk::CommandBuffer(command);
   c.begin({ vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-  
+  gpuTimer.begin(c);
+
   vk::ImageMemoryBarrier barrierBegin;
   barrierBegin.oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
   barrierBegin.newLayout = vk::ImageLayout::eGeneral;
@@ -4585,6 +4588,7 @@ void RBGGeneratorVulkan::update(VIDVulkan::RBGDrawInfo * rbg, const vdp2rotation
     }
   }
   c.dispatch(rbg_groups_x, rbg_groups_y, 1);
+  gpuTimer.mark(c, "dispatch");
 
   vk::ImageMemoryBarrier barrier;
   barrier.oldLayout = vk::ImageLayout::eGeneral;

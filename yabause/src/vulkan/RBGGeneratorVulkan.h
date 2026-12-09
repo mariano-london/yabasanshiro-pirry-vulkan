@@ -33,6 +33,7 @@ extern "C" {
 
 #include "vulkan/VIDVulkan.h"
 #include "vulkan/vulkan.hpp"
+#include "vulkan/GpuTimer.h"
 
 struct RBGUniform;
 
@@ -104,6 +105,12 @@ protected:
      whatever CPU work happens between two update() calls on this instance, the same pattern already used
      by Vdp1Renderer::erase/drawEnd and VIDVulkan::Vdp2DrawEnd main. */
   VkFence pendingFence_ = VK_NULL_HANDLE;
+
+  /* 2026-12-08 (report-optimization-rk3566.txt Stage 7): settles the Stage 3a/3b workgroup-size/FP16
+     questions by measurement instead of opinion. Paired with pendingFence_ the same way Vdp1Renderer
+     pairs its gpuTimer with its own deferred fence (see Vdp1CompleteFences in Vdp1Renderer.cpp):
+     collect() only runs once the fence that proves the timestamps were actually written has completed. */
+  YabaGpuTimer gpuTimer;
 
   vk::PipelineLayout pipelineLayout = nullptr;
   vk::DescriptorPool descriptorPool = nullptr;
