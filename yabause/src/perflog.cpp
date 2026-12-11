@@ -154,7 +154,7 @@ void PerfLogInit(const char *rom_path)
           "texdecode_us,texdecode_n,"
           "vk_texup_us,vk_fence_us,vk_gen_us,vk_end_us,vk_qidle_us,vk_submits,vk_subcall_us,vk_prep_us,"
           "vk_pre_us,vk_nbg3_us,vk_nbg2_us,vk_nbg1_us,vk_nbg0_us,vk_rbg0_us,"
-          "rt_busy_us,rt_idle_us,vk_wv1_us,vk_wscene_us,vk_acquire_us\n");
+          "rt_busy_us,rt_idle_us,vk_wv1_us,vk_wscene_us,vk_acquire_us,vk_rbgqidle_us\n");
   fprintf(g_seconds, "# rom=%s\n", rom_path ? rom_path : "unknown");
   fprintf(g_seconds, "t_ms,fps,skipped,vdp1,idle_skips,d_fields,saturation,soc_mC,gpu_mC,cpu_khz,gpu_hz,mem_avail_mb\n");
   fflush(g_seconds);
@@ -298,7 +298,7 @@ void PerfFrameEnd(void)
           "%lld,%lld,%lld,%lld,"
           "%lld,%lld,"
           "%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,"
-          "%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld\n",
+          "%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld\n",
           g_frame_no++,
           (now - g_t_origin) / 1000000LL,
           exec_ns / 1000LL,
@@ -349,7 +349,8 @@ void PerfFrameEnd(void)
           g_vk_acc[15].exchange(0, std::memory_order_relaxed) / 1000LL,
           g_vk_acc[16].exchange(0, std::memory_order_relaxed) / 1000LL,
           g_vk_acc[17].exchange(0, std::memory_order_relaxed) / 1000LL,
-          g_vk_acc[18].exchange(0, std::memory_order_relaxed) / 1000LL);
+          g_vk_acc[18].exchange(0, std::memory_order_relaxed) / 1000LL,
+          g_vk_acc[19].exchange(0, std::memory_order_relaxed) / 1000LL);
 
   g_behind_us = 0;
   g_skip_decided = 0;

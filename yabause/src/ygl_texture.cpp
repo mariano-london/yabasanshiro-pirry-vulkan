@@ -4519,15 +4519,11 @@ void RBGGeneratorVulkan::update(VIDVulkan::RBGDrawInfo * rbg, const vdp2rotation
     }
   }
 
-  /* The device-lost error of the NiGHTS crash is first reported by this call (it waits for ALL queued work, so the faulting job can be any
-     earlier one). Print the flight recorder before the exception takes the process down. */
-  try {
-    queue.waitIdle();
-  } catch (vk::SystemError & e) {
-    fprintf(stderr, "RBG: queue.waitIdle threw: %s\n", e.what());
-    YabaVkRunFailHook("rotation layer waitIdle");
-    throw;
-  }
+  /* DEVICE TEST CANDIDATE (2026-12-11, user-approved, report-optimization-rk3566.txt Sec.12): queue.waitIdle()
+     removed now that barrierBegin above correctly declares the fragment-shader-read dependency it used to
+     paper over. pirri-rk3566-vk stays on 577cde4d5f51fa33948a4490baa31532 as rollback; watch for hangs or
+     device-lost on Mali/kbase (NiGHTS's historical failure mode), not just fps. */
+  // logging-removal-approved
 
   //vk::CommandBufferUsageFlagBits::eSimultaneousUse
 
@@ -4551,8 +4547,13 @@ void RBGGeneratorVulkan::update(VIDVulkan::RBGDrawInfo * rbg, const vdp2rotation
   barrierBegin.srcAccessMask = vk::AccessFlagBits::eShaderRead;
   barrierBegin.dstAccessMask = vk::AccessFlags();
 
+  /* 2026-12-10 (report-optimization-rk3566.txt Sec.12): srcStageMask used to say only eComputeShader, but
+     the actual previous reader of this image is the main scene's FRAGMENT shader (program->interuput_texture,
+     VIDVulkan.cpp ~2478-2483), sampled from a separate vkQueueSubmit on the same queue. The old mask created
+     no dependency on that read at all -- queue.waitIdle() a few lines above was silently covering for it.
+     Includes eComputeShader too in case anything else ever reads this image from a compute pass. */
   c.pipelineBarrier(
-    vk::PipelineStageFlagBits::eComputeShader,
+    vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eComputeShader,
     vk::PipelineStageFlagBits::eComputeShader,
     vk::DependencyFlags(),
     0, nullptr,
