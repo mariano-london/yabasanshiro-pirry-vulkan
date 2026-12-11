@@ -12,6 +12,8 @@ Also: **devmiyax** (original Yaba Sanshiro + its Vulkan renderer), the Yabause d
 
 ## Install
 
+Download `yabasanshiro-pirry-vulkan-rk3566-0.9.1` from the [latest release](https://github.com/mariano-london/yabasanshiro-pirry-vulkan/releases/latest), then:
+
 ```bash
 sudo cp yabasanshiro-pirry-vulkan-rk3566-0.9.1 /opt/yabasanshiro/pirri-rk3566-vk
 sudo chmod 755 /opt/yabasanshiro/pirri-rk3566-vk
