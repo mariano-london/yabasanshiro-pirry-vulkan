@@ -1,6 +1,6 @@
 # yabasanshiro-pirry-vulkan
 
-Vulkan renderer for [yabasanshiro-pirry](https://github.com/pirrypirrypirry/yabasanshiro-pirry) on RK3566 handhelds (Mali-G52). Test release, version 0.9.0.
+Vulkan renderer for [yabasanshiro-pirry](https://github.com/pirrypirrypirry/yabasanshiro-pirry) on RK3566 handhelds (Mali-G52). Test release, version 0.9.1.
 
 dArkOS already ships pirry's OpenGL ES build, you don't need this to play. Grab it only if you want to try Vulkan and report back. Only tested on a PowKiddy RGB30.
 
@@ -13,7 +13,7 @@ Also: **devmiyax** (original Yaba Sanshiro + its Vulkan renderer), the Yabause d
 ## Install
 
 ```bash
-sudo cp yabasanshiro-pirry-vulkan-rk3566-0.9.0 /opt/yabasanshiro/pirri-rk3566-vk
+sudo cp yabasanshiro-pirry-vulkan-rk3566-0.9.1 /opt/yabasanshiro/pirri-rk3566-vk
 sudo chmod 755 /opt/yabasanshiro/pirri-rk3566-vk
 ```
 
@@ -45,8 +45,7 @@ Select opens the menu. Select+Start quits. Menu: Video, Sound, Controls (rebind 
 
 ## Known issues
 
-- **NiGHTS into Dreams** crashes the GPU after a while. Works fine on pirry's build. Not fixed yet.
-- A few visual glitches in Virtua Fighter 2 and on some loading screens.
+- A few visual glitches on some loading screens.
 
 ## Building from source
 
@@ -55,9 +54,9 @@ git clone --recursive https://github.com/mariano-london/yabasanshiro-pirry-vulka
 cd yabasanshiro-pirry-vulkan && mkdir build && cd build
 cmake ../yabause -DCMAKE_BUILD_TYPE=Release -DYAB_PORTS=retro_arena \
   -DYAB_WANT_DYNAREC_DEVMIYAX=ON -DYAB_WANT_VULKAN=ON -DUSE_EGL=ON \
-  -DCMAKE_C_FLAGS="-O3 -mcpu=cortex-a55 -fno-strict-aliasing -D_GNU_SOURCE -Wno-implicit-function-declaration -Wno-incompatible-pointer-types -Wno-int-conversion" \
-  -DCMAKE_CXX_FLAGS="-O3 -mcpu=cortex-a55 -fno-strict-aliasing -D_GNU_SOURCE" \
-  -DCMAKE_EXE_LINKER_FLAGS="-Wl,--allow-multiple-definition"
+  -DCMAKE_C_FLAGS="-O3 -mcpu=cortex-a55 -mtune=cortex-a55 -flto=auto -fno-strict-aliasing -D_GNU_SOURCE -Wno-implicit-function-declaration -Wno-incompatible-pointer-types -Wno-int-conversion" \
+  -DCMAKE_CXX_FLAGS="-O3 -mcpu=cortex-a55 -mtune=cortex-a55 -flto=auto -fno-strict-aliasing -D_GNU_SOURCE" \
+  -DCMAKE_EXE_LINKER_FLAGS="-Wl,--allow-multiple-definition -mtune=cortex-a55 -flto=auto"
 make -j$(nproc)
 ```
 Needs `libvulkan-dev libshaderc-dev libglm-dev` on top of pirry's usual build deps. **`-mcpu=cortex-a55` is RK3566 only, it will crash on RK3326.**

@@ -240,7 +240,7 @@ static void DrawTextMenu();
 
 using std::string;
 /* Fork identity: shown by --version and logged at start so a log or a bug report names the exact build. */
-#define YABA_VULKAN_FORK_VERSION "0.9.0"
+#define YABA_VULKAN_FORK_VERSION "0.9.1"
 #define YABA_PIRRY_BASE_VERSION "1.6.3"
 string g_keymap_filename;
 
